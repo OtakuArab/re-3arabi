@@ -11,25 +11,24 @@
 </p>
 
 <h2>⬇️ التثبيت والتحميل</h2>
-<p>انسخ الرابط والصقه في التطبيق أو اضغط على الصورة لتحميل الإضافات:</p>
+<p>انسخ الرابط التالي والصقه في التطبيق ضمن <b>الإعدادات ← الإضافات ← إضافة مستودع</b>:</p>
 
 ```text
 https://raw.githubusercontent.com/OtakuArab/re-3arabi/refs/heads/main/repo.json
 ```
 
-<p align="left"><a href="https://abodabodd.github.io/testpage/"><img src="https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTbrCPMjoDiORDnpcSxcPa6g-7bWW31r6-BLQ&s" alt="Install Extensions" width="200"/></a></p>
+<p align="left"><a href="https://github.com/OtakuArab/re-3arabi"><img src="https://img.shields.io/badge/GitHub-OtakuArab%2Fre--3arabi-181717?style=for-the-badge&logo=github&logoColor=white" alt="فتح المستودع على GitHub" height="28"/></a></p>
+
+<h3>🧩 الإضافات المضافة في هذا المستودع</h3>
+<ul>
+<li>🎬 <b>3Ashiq | قصة عشق:</b> مسلسلات تركية مترجمة ومدبلجة وأفلام تركية، مع دعم الحلقات القديمة والجديدة وجميع السيرفرات المتاحة (ukrcdn، miravd، mwdy، Dailymotion).</li>
+<li>📥 <b>MoviesMod:</b> أفلام ومسلسلات هندية وبوليوود وويب سيرفرات بجودات متعددة، مع استخراج روابط Cloud Direct وPixeldrain وGoFile.</li>
+</ul>
 
 <h2>📺 لمستخدمي التلفاز (Android TV)</h2>
 <p>
-بدلاً من كتابة الرابط الكامل باستخدام الريموت، يمكنك استخدام أحد الرموز المختصرة التالية داخل خانة إضافة المستودع:
+استخدم زر <b>إضافة مستودع</b> في التطبيق والصق الرابط الكامل أعلاه (لا توجد رموز مختصرة لهذا المستودع).
 </p>
-
-```text
-arb
-```
-```text
-343
-```
 
 <p>إذا لم يفتح معك غيّر الـ DNS من إعدادات Cloudstream ⚙️</p>
 
@@ -37,12 +36,7 @@ arb
 <p>إذا لم يكن التطبيق مثبتاً لديك بعد، يمكنك تحميل أحدث نسخة Pre-Release من هنا:</p>
 
 <p align="left"><a href="https://github.com/recloudstream/cloudstream/releases/download/pre-release/app-prerelease-release.apk"><img src="https://raw.githubusercontent.com/recloudstream/cloudstream/HEAD/.github/images/download-cloudstream-pre.png" alt="Download Cloudstream Pre-Release" width="430"/></a></p>
-<p>للتنزيل للتلفاز بواسطة Downloader 
-استخدم الكود </p>
-
-```text
-532423
-```
+<p>أو حمّل التطبيق على التلفاز مباشرة من خلال متصفح التلفاز أو عبر تطبيق Send Files to TV من الرابط الرسمي أعلاه.</p>
 
 <h2>💬 المجتمع والدعم</h2>
 <p>انضم إلينا لمتابعة أحدث التحديثات، الإبلاغ عن المشاكل، أو مشاركة اقتراحاتك:</p>

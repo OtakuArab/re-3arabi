@@ -48,14 +48,23 @@ class Ashiq : MainAPI() {
         private const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private val PACKER_REGEX = Regex(
-            """eval\(function\(p,a,c,k,e,d\)\{.*?\}\('((?:[^'\\]|\\.)*)',(\d+),(\d+),'((?:[^'\\]|\\.)*)'\.split\('\|'\)\)\)""",
+            """eval\(function\(p,a,c,k,e,d\)\{.*?\}\('((?:[^'\\]|\\.)*)',(\d+),(\d+),'((?:[^'\\]|\\.)*)'\.split\('\|'\)""",
             RegexOption.DOT_MATCHES_ALL
         )
         private val M3U8_REGEX = Regex("""https?://[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*""", RegexOption.IGNORE_CASE)
         private val MP4_REGEX = Regex("""https?://[^"'\s<>\\]+\.mp4[^"'\s<>\\]*""", RegexOption.IGNORE_CASE)
         private val FILE_REGEX = Regex("""file\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         private val EMBED_LINK_REGEX = Regex("""https?://3ashiq\.com/embed/[^"'\s<>\\]+""")
-        private val DM_REGEX = Regex("""dailymotion\.com/video/([A-Za-z0-9]+)""")
+        private val DM_REGEX = Regex("""(?:dailymotion\.com/(?:embed/)?video/|dai\.ly/)([A-Za-z0-9]+)""")
+        private val RESOLUTION_REGEX = Regex("""RESOLUTION=(\d+)x(\d+)""")
+        private val NAME_REGEX = Regex("""NAME="([^"]+)"""")
+        private val UKRCDN_FALLBACK_HOSTS = listOf(
+            "s2.ukrcdn.xyz",
+            "s3.ukrcdn.xyz",
+            "s5.ukrcdn.xyz",
+            "s6.ukrcdn.xyz",
+            "s7.ukrcdn.xyz"
+        )
         private val VIDEO_ID_REGEX = Regex("""VIDEO_ID\s*=\s*["']([^"']+)["']""")
         private val PLAYBACK_G_REGEX = Regex("""playback\?g=([^"'\s]+)""")
         private val HERO_POSTER_REGEX = Regex("""--hero-poster\s*:\s*url\('([^']+)'\)""")
@@ -107,10 +116,7 @@ class Ashiq : MainAPI() {
         }.ifBlank {
             selectFirst("img[alt]")?.attr("alt")?.trim().orEmpty()
         }.ifBlank { return null }
-        val img = selectFirst("img")
-        val poster = img?.let { el ->
-            el.attr("data-src").ifBlank { el.attr("data-lazy-src") }.ifBlank { el.attr("src") }.trim()
-        }?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+        val poster = selectFirst("img")?.let { bestImageSource(it) }?.let { fixUrl(it) }
 
         return if (href.contains("/watch/tvshows/")) {
             newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
@@ -151,9 +157,7 @@ class Ashiq : MainAPI() {
             ?: "بدون عنوان"
         val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
             ?: HERO_POSTER_REGEX.find(html)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
-            ?: doc.selectFirst(".poster-card img, article img")?.let { img ->
-                img.attr("data-src").ifBlank { img.attr("src") }.trim()
-            }?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+            ?: doc.selectFirst(".poster-card img, article img")?.let { bestImageSource(it) }?.let { fixUrl(it) }
         val plot = doc.selectFirst("meta[name=description]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
         val genres = doc.select(".categories a").map { it.text().trim() }
             .filter { it.isNotBlank() && !it.contains("جميع") }
@@ -244,7 +248,7 @@ class Ashiq : MainAPI() {
 
         val seenIframes = linkedSetOf<String>()
         doc.select("iframe[src]").forEach { frame ->
-            val src = fixUrl(frame.attr("src").trim())
+            val src = absoluteUrl(embedUrl, frame.attr("src"))
             if (src.startsWith("http") && seenIframes.add(src)) {
                 val ok = runCatching { processIframe(src, embedUrl, callback) }.getOrElse { e ->
                     Log.e(TAG, "iframe error $src: ${e.message}")
@@ -271,7 +275,7 @@ class Ashiq : MainAPI() {
         }
 
         doc.select("video[src], video source[src]").forEach { el ->
-            val src = fixUrl(el.attr("src").trim())
+            val src = absoluteUrl(embedUrl, el.attr("src"))
             if (src.startsWith("http")) {
                 emit(callback, "سيرفر 3ashiq", src, referer = embedUrl)
                 any = true
@@ -303,36 +307,77 @@ class Ashiq : MainAPI() {
         embedUrl: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val html = fetchHtml(iframeUrl, referer = embedUrl) ?: return false
-        val videoId = VIDEO_ID_REGEX.find(html)?.groupValues?.getOrNull(1)
-            ?: iframeUrl.substringBefore("?").trimEnd('/').substringAfterLast('/')
-        val g = PLAYBACK_G_REGEX.find(html)?.groupValues?.getOrNull(1)
-        val apiUrl = "https://ukrcdn.club/api/videos/$videoId/playback" + if (g != null) "?g=$g" else ""
-        val body = runCatching {
-            app.get(
-                apiUrl,
-                headers = baseHeaders() + mapOf("Accept" to "application/json"),
-                referer = iframeUrl,
-                timeout = 45
-            ).text
-        }.getOrNull() ?: return false
-        val json = runCatching { JSONObject(body) }.getOrNull() ?: return false
         val links = linkedSetOf<String>()
-        json.optString("url").takeIf { it.startsWith("http") }?.let { links.add(it) }
-        json.optString("file").takeIf { it.startsWith("http") }?.let { links.add(it) }
-        val sources = json.optJSONArray("sources")
-        if (sources != null) {
-            for (i in 0 until sources.length()) {
-                val source = sources.optJSONObject(i) ?: continue
-                val url = source.optString("url").ifBlank { source.optString("file") }
-                if (url.startsWith("http")) links.add(url)
+        for (attempt in 0 until 3) {
+            val html = fetchHtml(iframeUrl, referer = embedUrl) ?: continue
+            val videoId = VIDEO_ID_REGEX.find(html)?.groupValues?.getOrNull(1)
+                ?: iframeUrl.substringBefore("?").trimEnd('/').substringAfterLast('/')
+            val g = PLAYBACK_G_REGEX.find(html)?.groupValues?.getOrNull(1)
+            val apiUrl = "https://ukrcdn.club/api/videos/$videoId/playback" + if (g != null) "?g=$g" else ""
+            val body = runCatching {
+                app.get(
+                    apiUrl,
+                    headers = baseHeaders() + mapOf("Accept" to "application/json"),
+                    referer = iframeUrl,
+                    timeout = 30
+                ).text
+            }.getOrNull()
+            val json = body?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (json != null) {
+                json.optString("url").takeIf { it.startsWith("http") }?.let { links.add(it) }
+                json.optString("file").takeIf { it.startsWith("http") }?.let { links.add(it) }
+                val sources = json.optJSONArray("sources")
+                if (sources != null) {
+                    for (i in 0 until sources.length()) {
+                        val source = sources.optJSONObject(i) ?: continue
+                        val url = source.optString("url").ifBlank { source.optString("file") }
+                        if (url.startsWith("http")) links.add(url)
+                    }
+                }
             }
+            if (links.isNotEmpty()) break
+            if (attempt < 2) delay(500L * (attempt + 1))
         }
         if (links.isEmpty()) return false
         links.forEach { link ->
-            emit(callback, "سيرفر ukrcdn", link, referer = "https://ukrcdn.club/")
+            val working = resolveUkrcdnLink(link)
+            emit(callback, "سيرفر ukrcdn", working, referer = "https://ukrcdn.club/")
         }
         return true
+    }
+
+    // The playback API sometimes returns a node subdomain that has no working DNS record
+    // (e.g. s4 / s10). The signed path is valid on every healthy node, so probe the
+    // original URL and fall back to the known working nodes when needed.
+    private suspend fun resolveUkrcdnLink(url: String): String {
+        if (probeUrl(url)) return url
+        val host = hostOf(url)
+        if (!host.endsWith("ukrcdn.xyz")) return url
+        val path = url.substringAfter("://").let { rest ->
+            if (rest.contains("/")) "/" + rest.substringAfter("/") else "/"
+        }
+        for (alt in UKRCDN_FALLBACK_HOSTS) {
+            if (alt == host) continue
+            val candidate = "https://$alt$path"
+            if (probeUrl(candidate)) return candidate
+        }
+        return url
+    }
+
+    private suspend fun probeUrl(url: String): Boolean {
+        return runCatching {
+            val res = app.get(
+                url,
+                headers = baseHeaders() + mapOf(
+                    "Accept" to "*/*",
+                    "Range" to "bytes=0-"
+                ),
+                referer = "https://ukrcdn.club/",
+                allowRedirects = false,
+                timeout = 8
+            )
+            res.code in 200..299
+        }.getOrDefault(false)
     }
 
     private suspend fun extractMiravd(
@@ -386,6 +431,15 @@ class Ashiq : MainAPI() {
         val qualities = json.optJSONObject("qualities") ?: return false
         val seen = linkedSetOf<String>()
         var found = false
+        val dmManifestHeaders = mapOf(
+            "Origin" to "https://www.dailymotion.com",
+            "Referer" to "https://www.dailymotion.com/",
+            "Range" to "bytes=0-"
+        )
+        val dmPlayHeaders = mapOf(
+            "Origin" to "https://www.dailymotion.com",
+            "Referer" to "https://www.dailymotion.com/"
+        )
         val keys = qualities.keys()
         while (keys.hasNext()) {
             val key = keys.next()
@@ -394,18 +448,71 @@ class Ashiq : MainAPI() {
                 .mapNotNull { i -> arr.optJSONObject(i)?.optString("url")?.takeIf { it.startsWith("http") } }
                 .firstOrNull() ?: continue
             if (!seen.add(url)) continue
-            val quality = if (key.equals("auto", true)) Qualities.Unknown.value else key.toIntOrNull() ?: Qualities.Unknown.value
-            emit(
-                callback,
-                "سيرفر Dailymotion",
-                url,
-                referer = "https://www.dailymotion.com/",
-                quality = quality,
-                headers = mapOf("Origin" to "https://www.dailymotion.com")
-            )
-            found = true
+            val keyQuality = if (key.equals("auto", true)) Qualities.Unknown.value else key.toIntOrNull() ?: Qualities.Unknown.value
+            // Dailymotion's CDN rejects the master manifest unless Origin + Range are sent
+            // (403 otherwise), so resolve the master playlist ourselves and emit the variant
+            // playlists which play fine with normal headers.
+            val master = runCatching {
+                app.get(
+                    url,
+                    headers = baseHeaders() + dmManifestHeaders,
+                    referer = "https://www.dailymotion.com/",
+                    timeout = 30
+                )
+            }.getOrNull()
+            val variants = if (master != null && master.code in 200..299) {
+                parseHlsVariants(master.text, master.url)
+            } else {
+                emptyList()
+            }
+            if (variants.isNotEmpty()) {
+                variants.forEach { (variantUrl, height) ->
+                    emit(
+                        callback,
+                        "سيرفر Dailymotion",
+                        variantUrl,
+                        referer = "https://www.dailymotion.com/",
+                        quality = if (height > 0) height else keyQuality,
+                        headers = dmPlayHeaders
+                    )
+                    found = true
+                }
+            } else {
+                emit(
+                    callback,
+                    "سيرفر Dailymotion",
+                    url,
+                    referer = "https://www.dailymotion.com/",
+                    quality = keyQuality,
+                    headers = dmManifestHeaders
+                )
+                found = true
+            }
         }
         return found
+    }
+
+    private fun parseHlsVariants(manifest: String, baseUrl: String): List<Pair<String, Int>> {
+        val lines = manifest.lines()
+        val variants = mutableListOf<Pair<String, Int>>()
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i].trim()
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                var j = i + 1
+                while (j < lines.size && (lines[j].isBlank() || lines[j].trim().startsWith("#"))) j++
+                if (j < lines.size) {
+                    val variantUrl = absoluteUrl(baseUrl, lines[j].trim())
+                    val height = RESOLUTION_REGEX.find(line)?.groupValues?.getOrNull(2)?.toIntOrNull()
+                        ?: NAME_REGEX.find(line)?.groupValues?.getOrNull(1)?.filter { it.isDigit() }?.toIntOrNull()
+                        ?: 0
+                    if (variantUrl.startsWith("http")) variants.add(variantUrl to height)
+                    i = j
+                }
+            }
+            i++
+        }
+        return variants
     }
 
     private suspend fun extractGeneric(
@@ -522,5 +629,33 @@ class Ashiq : MainAPI() {
 
     private fun hostOf(url: String): String {
         return runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+    }
+
+    private fun absoluteUrl(base: String, url: String): String {
+        val clean = url.trim()
+        if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
+        if (clean.isBlank()) return clean
+        return runCatching { URI(base).resolve(clean).toString() }.getOrDefault(clean)
+    }
+
+    private fun bestImageSource(img: Element): String? {
+        val srcset = img.attr("srcset").trim()
+        if (srcset.isNotBlank()) {
+            val best = srcset.split(",").mapNotNull { part ->
+                val bits = part.trim().split(Regex("""\s+"""))
+                val url = bits.getOrNull(0)?.trim().orEmpty()
+                if (url.isBlank()) return@mapNotNull null
+                val descriptor = bits.getOrNull(1)?.trim()?.lowercase().orEmpty()
+                val weight = when {
+                    descriptor.endsWith("w") -> descriptor.dropLast(1).toIntOrNull() ?: 0
+                    descriptor.endsWith("x") -> ((descriptor.dropLast(1).toDoubleOrNull() ?: 0.0) * 1000).toInt()
+                    else -> 0
+                }
+                url to weight
+            }.maxByOrNull { it.second }?.first
+            if (!best.isNullOrBlank()) return best
+        }
+        return img.attr("data-src").ifBlank { img.attr("data-lazy-src") }.ifBlank { img.attr("src") }
+            .trim().takeIf { it.isNotBlank() }
     }
 }

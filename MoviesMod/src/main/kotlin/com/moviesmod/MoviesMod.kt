@@ -24,7 +24,6 @@ import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
-import java.util.UUID
 
 class MoviesMod : MainAPI() {
     override var mainUrl = "https://moviesmod.cfd"
@@ -188,7 +187,7 @@ class MoviesMod : MainAPI() {
             val label = SPACES_REGEX.replace(btn.text().trim(), " ")
             val serverLabel = serverName(label)
             if (serverLabel == "Telegram") continue
-            val href = fixUrl(btn.attr("href"))
+            val href = absoluteUrl(cloudUrl, btn.attr("href"))
             val emitted = runCatching {
                 resolveButton(cloudUrl, href, serverLabel, rowLabel, fileName, baseQuality, callback)
             }.getOrElse { false }
@@ -229,16 +228,19 @@ class MoviesMod : MainAPI() {
             return extractGoFile(goFileUrl, serverLabel, rowLabel, fileName, quality, callback)
         }
 
-        val token = UUID.randomUUID().toString().replace("-", "")
-        val sep = if (href.contains("?")) "&" else "?"
         val res = runCatching {
-            app.get("$href${sep}dl_token=$token", headers = baseHeaders(), referer = cloudUrl, allowRedirects = false)
+            app.get(href, headers = baseHeaders(), referer = cloudUrl, allowRedirects = false, timeout = 30)
         }.getOrNull() ?: return false
-        if (res.code !in 300..399) return false
-        val loc = res.headers["location"]?.trim()?.takeIf { it.isNotBlank() } ?: return false
-        val target = fixUrl(loc)
-        val host = hostOf(target)
         val linkLabel = displayLabel(rowLabel, fileName)
+        if (res.code !in 300..399) {
+            // Some servers answer with the page directly instead of redirecting.
+            return if (res.code in 200..299) {
+                resolveGenericPage(href, cloudUrl, serverLabel, linkLabel, quality, callback, fileName = fileName)
+            } else false
+        }
+        val loc = res.headers["location"]?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        val target = absoluteUrl(href, loc)
+        val host = hostOf(target)
 
         return when {
             host.contains("pixeldrain") -> {
@@ -249,7 +251,8 @@ class MoviesMod : MainAPI() {
                 true
             }
 
-            host.contains("gofile") || host.contains("t.me") || host.contains("telegram") -> false
+            host.contains("gofile") -> extractGoFile(target, serverLabel, rowLabel, fileName, quality, callback)
+            host.contains("t.me") || host.contains("telegram") -> false
             isDirectMedia(target, host) -> {
                 emitLink(callback, serverLabel, linkLabel, target, quality, FILESDL_REFERER, fileName)
                 true
@@ -363,11 +366,11 @@ class MoviesMod : MainAPI() {
         val doc = res.document
         val next = linkedSetOf<String>()
         doc.select("iframe[src], frame[src]").forEach { el ->
-            val src = el.attr("src").trim()
+            val src = absoluteUrl(finalUrl, el.attr("src"))
             if (src.startsWith("http")) next.add(src)
         }
         doc.select("a[href]").forEach { a ->
-            val h = a.attr("href").trim()
+            val h = absoluteUrl(finalUrl, a.attr("href"))
             val lower = h.lowercase()
             if (h.startsWith("http") && (
                     lower.contains("hubcloud") || lower.contains("gdflix") || lower.contains("buzzheavier") ||
@@ -430,7 +433,8 @@ class MoviesMod : MainAPI() {
         val path = runCatching { URI(url).path?.lowercase().orEmpty() }.getOrDefault("")
         val lowerHost = host.lowercase()
         if (lowerHost.endsWith(".r2.dev") || lowerHost.contains("r2.cloudflarestorage.com") ||
-            lowerHost.contains("pixeldrain") || lowerHost.contains("video-gen.xyz")
+            lowerHost.contains("pixeldrain") || lowerHost.endsWith(".pixeldrain.dev") ||
+            lowerHost.contains("video-gen.xyz")
         ) return true
         return path.endsWith(".mkv") || path.endsWith(".mp4") || path.endsWith(".m3u8") ||
             path.endsWith(".webm") || path.endsWith(".mov") || path.endsWith(".avi")
@@ -438,6 +442,13 @@ class MoviesMod : MainAPI() {
 
     private fun hostOf(url: String): String {
         return runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+    }
+
+    private fun absoluteUrl(base: String, url: String): String {
+        val clean = url.trim()
+        if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
+        if (clean.isBlank()) return clean
+        return runCatching { URI(base).resolve(clean).toString() }.getOrDefault(clean)
     }
 
     private fun displayLabel(rowLabel: String, fileName: String): String {
