@@ -1,9 +1,9 @@
 package com.moviesmod
 
-import com.lagradost.cloudstream3.MainAPI
-import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
@@ -20,10 +20,12 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import org.json.JSONObject
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.util.Locale
 
 class MoviesMod : MainAPI() {
     override var mainUrl = "https://moviesmod.cfd"
@@ -55,6 +57,17 @@ class MoviesMod : MainAPI() {
         val sources: List<LinkSource> = emptyList()
     )
 
+    private data class RawSearchItem(
+        val response: SearchResponse,
+        val rawTitle: String
+    )
+
+    private data class GoFileItem(
+        val link: String,
+        val name: String,
+        val size: Long
+    )
+
     companion object {
         private const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -65,10 +78,25 @@ class MoviesMod : MainAPI() {
         private const val GOFILE_BUCKET_MS = 14_400_000L
         private val TITLE_PREFIX_REGEX =
             Regex("""^(?:(?:4K|2K|UHD|FHD|HD|HQ|CAM|HDCAM|HDTC|HDTS|PRE-?DVD)\s+)*Download\s+""", RegexOption.IGNORE_CASE)
+        private val TITLE_STOP_REGEX = Regex(
+            """(?i)\s*(?:[\(\[]\s*)?\b(?:hindi|tamil|telugu|malayalam|kannada|english|urdu|punjabi|bollywood|hollywood|south|dual\s*audio|multi\s*audio|hqcam|hdcam|hdts|hdtc|hdtv|web-?dl|webrip|bluray|brrip|dvdrip|predvd|pre-?dvd|camrip|cam|x264|x265|hevc|esub|esubs|subbed|dubbed|480p|540p|720p|1080p|2160p|4k|2k|uhd|fhd|web\s*series|complete)\b.*$"""
+        )
         private val QUALITY_REGEX = Regex("""(?<!\d)(2160|1440|1080|720|480|360|240)p""", RegexOption.IGNORE_CASE)
         private val SPACES_REGEX = Regex("""\s+""")
+        private val SIZE_REGEX = Regex("""(?i)(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|B)\b""")
+        private val ARCHIVE_REGEX = Regex("""\.(?:zip|rar|7z)(?:\?|$)""", RegexOption.IGNORE_CASE)
+        private val SEARCH_TOKEN_REGEX = Regex("""[\p{L}\p{N}]+""")
+        private val YEAR_WORD_REGEX = Regex("""^(?:19|20)\d{2}$""")
+        private val SEARCH_STOP_WORDS = setOf(
+            "the", "a", "an", "of", "and", "or", "in", "on", "to", "for", "with", "full",
+            "movie", "movies", "film", "films", "download", "watch", "online", "hd",
+            "hindi", "tamil", "telugu", "malayalam", "kannada", "english", "urdu", "punjabi",
+            "dubbed", "dual", "audio", "web", "series", "season", "episode", "episodes",
+            "في", "من", "على", "الى", "إلى", "عن", "مع", "او", "أو", "و", "مسلسل", "فيلم",
+            "حلقة", "الحلقة", "مترجم", "مدبلج", "كامل", "كاملة"
+        )
         private val MEDIA_URL_REGEX = Regex(
-            """https?://[^"'\s<>\\]+?\.(?:m3u8|mp4|mkv|webm)(?:\?[^"'\s<>\\]*)?""",
+            """https?://[^"'\s<>\\]+?\.(?:m3u8|mp4|mkv|webm|mov|avi|zip|rar|7z)(?:\?[^"'\s<>\\]*)?""",
             RegexOption.IGNORE_CASE
         )
     }
@@ -78,13 +106,24 @@ class MoviesMod : MainAPI() {
         "Accept-Language" to "en-US,en;q=0.9"
     )
 
+    private fun cleanDisplayTitle(raw: String): String {
+        val normalized = SPACES_REGEX.replace(raw.trim(), " ")
+        if (normalized.isBlank()) return ""
+        var title = TITLE_PREFIX_REGEX.replace(normalized, "").trim()
+        TITLE_STOP_REGEX.findAll(title).firstOrNull { it.range.first > 0 }?.let { match ->
+            title = title.substring(0, match.range.first)
+        }
+        title = title.trim().trimEnd('-', ':', '|', '/', ',', '(', '[').trim()
+        return title.ifBlank { normalized }
+    }
+
     private fun Element.toSearchResponse(): SearchResponse? {
         val rawHref = attr("href").trim().takeIf { it.isNotBlank() } ?: return null
         val href = fixUrl(rawHref)
         val rawTitle = selectFirst(".mt")?.text()?.trim()?.takeIf { it.isNotBlank() }
             ?: selectFirst("img[alt]")?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
             ?: return null
-        val title = TITLE_PREFIX_REGEX.replace(rawTitle, "").trim().ifBlank { rawTitle }
+        val title = cleanDisplayTitle(rawTitle)
         val poster = selectFirst("img")?.let { img ->
             img.attr("data-src").ifBlank { img.attr("src") }.trim()
         }?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
@@ -112,17 +151,67 @@ class MoviesMod : MainAPI() {
         return newHomePageResponse(request.name, items, hasNext)
     }
 
+    private suspend fun fetchSearch(query: String): List<RawSearchItem> {
+        val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+        val document = runCatching {
+            app.get(
+                "$mainUrl/search.php?q=$encoded",
+                headers = baseHeaders(),
+                referer = "$mainUrl/",
+                timeout = 35
+            ).document
+        }.getOrNull() ?: return emptyList()
+        return document.select("a.mc").mapNotNull { el ->
+            val rawHref = el.attr("href").trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val rawTitle = el.selectFirst(".mt")?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: el.selectFirst("img[alt]")?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val title = cleanDisplayTitle(rawTitle)
+            val poster = el.selectFirst("img")?.let { img ->
+                img.attr("data-src").ifBlank { img.attr("src") }.trim()
+            }?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+            val response = newMovieSearchResponse(title, fixUrl(rawHref), TvType.Movie) {
+                this.posterUrl = poster
+            }
+            RawSearchItem(response, rawTitle.lowercase())
+        }.distinctBy { it.response.url }
+    }
+
     override suspend fun search(query: String): List<SearchResponse> {
-        val encoded = URLEncoder.encode(query, "UTF-8")
-        val document = app.get("$mainUrl/search.php?q=$encoded", headers = baseHeaders(), referer = "$mainUrl/").document
-        return document.select("a.mc").mapNotNull { it.toSearchResponse() }.distinctBy { it.url }
+        val q = query.trim()
+        if (q.isBlank()) return emptyList()
+        val direct = fetchSearch(q)
+        if (direct.isNotEmpty()) return direct.map { it.response }.distinctBy { it.url }
+        val allTokens = SEARCH_TOKEN_REGEX.findAll(q.lowercase())
+            .map { it.value }
+            .filter { it.length >= 2 }
+            .distinct()
+            .toList()
+        val searchTokens = allTokens
+            .filter { it !in SEARCH_STOP_WORDS && !YEAR_WORD_REGEX.matches(it) && it.length >= 3 }
+            .sortedByDescending { it.length }
+            .take(4)
+        if (searchTokens.isEmpty()) return emptyList()
+        val merged = linkedMapOf<String, Pair<SearchResponse, Int>>()
+        for (token in searchTokens) {
+            val found = fetchSearch(token)
+            for (item in found) {
+                val score = allTokens.count { item.rawTitle.contains(it) } * 10
+                val existing = merged[item.response.url]
+                if (existing == null || score > existing.second) {
+                    merged[item.response.url] = item.response to score
+                }
+            }
+        }
+        return merged.values.sortedByDescending { it.second }.map { it.first }
     }
 
     override suspend fun load(url: String): LoadResponse {
         val document = app.get(url, headers = baseHeaders(), referer = "$mainUrl/").document
-        val title = document.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
+        val rawTitle = document.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
             ?: document.selectFirst("h3.hlg")?.text()?.trim()?.takeIf { it.isNotBlank() }
-            ?: "Unknown"
+            ?: ""
+        val title = cleanDisplayTitle(rawTitle).ifBlank { "Unknown" }
         val poster = document.selectFirst("meta[property=og:image]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
         val plot = document.selectFirst("p.story, .story")?.text()?.trim()?.takeIf { it.isNotBlank() }
             ?: document.selectFirst("meta[name=description]")?.attr("content")?.trim()
@@ -176,20 +265,24 @@ class MoviesMod : MainAPI() {
     private suspend fun processSource(source: LinkSource, callback: (ExtractorLink) -> Unit): Boolean {
         val cloudUrl = source.url
         val doc = runCatching {
-            app.get(cloudUrl, headers = baseHeaders(), referer = "$mainUrl/").document
+            app.get(cloudUrl, headers = baseHeaders(), referer = "$mainUrl/", timeout = 40).document
         }.getOrNull() ?: return false
         val fileName = doc.selectFirst("h1.file-title")?.text()?.trim().orEmpty()
         val baseQuality = qualityFromText(source.label, fileName)
         val rowLabel = source.label.ifBlank { fileName }
+        val fallbackSize = extractSizeLabel(rowLabel)
         var found = false
 
         for (btn in doc.select("a.dl-button[href]")) {
-            val label = SPACES_REGEX.replace(btn.text().trim(), " ")
-            val serverLabel = serverName(label)
+            val rawLabel = SPACES_REGEX.replace(btn.text().trim(), " ")
+            val serverLabel = serverName(rawLabel)
             if (serverLabel == "Telegram") continue
+            val buttonSize = extractSizeLabel(rawLabel)
+            val sizeText = buttonSize ?: fallbackSize.orEmpty()
             val href = absoluteUrl(cloudUrl, btn.attr("href"))
+            if (!href.startsWith("http")) continue
             val emitted = runCatching {
-                resolveButton(cloudUrl, href, serverLabel, rowLabel, fileName, baseQuality, callback)
+                resolveButton(cloudUrl, href, serverLabel, rowLabel, fileName, baseQuality, sizeText, callback)
             }.getOrElse { false }
             if (emitted) found = true
         }
@@ -218,14 +311,15 @@ class MoviesMod : MainAPI() {
         rowLabel: String,
         fileName: String,
         quality: Int,
+        sizeLabel: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         if (serverLabel == "GoFile") {
             val goFileUrl = runCatching {
-                app.get(href, headers = baseHeaders(), referer = cloudUrl).url
+                app.get(href, headers = baseHeaders(), referer = cloudUrl, timeout = 35).url
             }.getOrNull()
             if (goFileUrl.isNullOrBlank()) return false
-            return extractGoFile(goFileUrl, serverLabel, rowLabel, fileName, quality, callback)
+            return extractGoFile(goFileUrl, serverLabel, fileName, quality, sizeLabel, callback)
         }
 
         val res = runCatching {
@@ -233,9 +327,8 @@ class MoviesMod : MainAPI() {
         }.getOrNull() ?: return false
         val linkLabel = displayLabel(rowLabel, fileName)
         if (res.code !in 300..399) {
-            // Some servers answer with the page directly instead of redirecting.
             return if (res.code in 200..299) {
-                resolveGenericPage(href, cloudUrl, serverLabel, linkLabel, quality, callback, fileName = fileName)
+                resolveGenericPage(href, cloudUrl, serverLabel, linkLabel, quality, callback, 0, fileName, sizeLabel)
             } else false
         }
         val loc = res.headers["location"]?.trim()?.takeIf { it.isNotBlank() } ?: return false
@@ -247,27 +340,65 @@ class MoviesMod : MainAPI() {
                 val id = target.substringBefore("?").trimEnd('/').substringAfterLast('/')
                 if (id.isBlank()) return false
                 val link = "https://pixeldrain.com/api/file/$id?download"
-                emitLink(callback, serverLabel, linkLabel, link, quality, PIXELDRAIN_REFERER, fileName)
+                val info = fetchPixeldrainInfo(id)
+                val finalName = fileName.ifBlank { info?.first.orEmpty() }
+                val finalSize = info?.second?.takeIf { it.isNotBlank() } ?: sizeLabel
+                emitLink(callback, serverLabel, linkLabel, link, quality, PIXELDRAIN_REFERER, finalName, finalSize)
                 true
             }
 
-            host.contains("gofile") -> extractGoFile(target, serverLabel, rowLabel, fileName, quality, callback)
+            host.contains("gofile") -> extractGoFile(target, serverLabel, fileName, quality, sizeLabel, callback)
             host.contains("t.me") || host.contains("telegram") -> false
             isDirectMedia(target, host) -> {
-                emitLink(callback, serverLabel, linkLabel, target, quality, FILESDL_REFERER, fileName)
+                val finalName = fileName.ifBlank { linkLabel }
+                val finalSize = sizeLabel.ifBlank { probeSize(target, FILESDL_REFERER) }
+                emitLink(callback, serverLabel, linkLabel, target, quality, FILESDL_REFERER, finalName, finalSize)
                 true
             }
 
-            else -> resolveGenericPage(target, cloudUrl, serverLabel, linkLabel, quality, callback, fileName = fileName)
+            else -> resolveGenericPage(target, cloudUrl, serverLabel, linkLabel, quality, callback, 0, fileName, sizeLabel)
         }
+    }
+
+    private suspend fun fetchPixeldrainInfo(id: String): Pair<String, String>? {
+        return runCatching {
+            val body = app.get(
+                "https://pixeldrain.com/api/file/$id/info",
+                headers = baseHeaders(),
+                timeout = 20
+            ).text
+            val json = JSONObject(body)
+            val name = json.optString("name")
+            val size = json.optLong("size", 0L)
+            val sizeText = if (size > 0) formatBytes(size) else ""
+            if (name.isBlank() && sizeText.isBlank()) null else name to sizeText
+        }.getOrNull()
+    }
+
+    private suspend fun probeSize(url: String, referer: String): String {
+        return runCatching {
+            val res = app.get(
+                url,
+                headers = baseHeaders() + mapOf("Range" to "bytes=0-0"),
+                referer = referer,
+                timeout = 15
+            )
+            val total = res.headers["content-range"]?.substringAfterLast("/")?.trim()?.toLongOrNull()
+            if (total != null && total > 0) {
+                formatBytes(total)
+            } else {
+                val length = res.headers["content-length"]?.trim()?.toLongOrNull()
+                if (length != null && length > 1) formatBytes(length) else ""
+            }
+        }.getOrDefault("")
     }
 
     private suspend fun extractGoFile(
         goFileUrl: String,
         serverLabel: String,
-        rowLabel: String,
         fileName: String,
         quality: Int,
+        sizeLabel: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val contentId = goFileUrl.substringBefore("?").trimEnd('/').substringAfterLast('/')
@@ -277,7 +408,7 @@ class MoviesMod : MainAPI() {
                 "https://api.gofile.io/accounts",
                 headers = mapOf("User-Agent" to UA)
             ).text
-            org.json.JSONObject(res).optJSONObject("data")?.optString("token").orEmpty()
+            JSONObject(res).optJSONObject("data")?.optString("token").orEmpty()
         }.getOrNull().orEmpty()
         if (token.isBlank()) return false
         val wt = runCatching { gofileWebsiteToken(token) }.getOrNull().orEmpty()
@@ -292,39 +423,57 @@ class MoviesMod : MainAPI() {
                     "Accept" to "application/json",
                     "Accept-Language" to "en-US,en;q=0.9",
                     "User-Agent" to UA
-                )
+                ),
+                timeout = 30
             ).text
         }.getOrNull() ?: return false
-        val dataObj = runCatching { org.json.JSONObject(body).optJSONObject("data") }.getOrNull() ?: return false
+        val dataObj = runCatching { JSONObject(body).optJSONObject("data") }.getOrNull() ?: return false
         val children = dataObj.optJSONObject("children") ?: return false
-        var found = false
+        val items = mutableListOf<GoFileItem>()
         val keys = children.keys()
         while (keys.hasNext()) {
             val item = children.optJSONObject(keys.next()) ?: continue
+            val type = item.optString("type")
+            if (type.isNotBlank() && type != "file") continue
             val link = item.optString("link")
+            if (!link.startsWith("http")) continue
             val name = item.optString("name")
-            val lower = name.lowercase()
-            if (link.startsWith("http") && !lower.endsWith(".zip") && !lower.endsWith(".rar") && !lower.endsWith(".7z")) {
-                val q = if (quality != Qualities.Unknown.value) quality else qualityFromText(name)
-                val label = listOf(rowLabel, name).filter { it.isNotBlank() && it != fileName }.joinToString(" · ")
-                val badge = linkBadge(link, name)
-                val isM3u8 = badge == "M3U8 / HLS"
-                callback(newExtractorLink(
-                    source = "MoviesMod · $serverLabel [$badge]",
-                    name = "$serverLabel · ${label.ifBlank { fileName.ifBlank { "Watch" } }} · [$badge]",
-                    url = link,
-                    type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                ) {
-                    this.referer = "https://gofile.io/"
-                    this.quality = q
-                    this.headers = mapOf(
-                        "Cookie" to "accountToken=$token",
-                        "User-Agent" to UA,
-                        "Referer" to "https://gofile.io/"
-                    )
-                })
-                found = true
+            val size = item.optLong("size", 0L)
+            items.add(GoFileItem(link, name, size))
+        }
+        if (items.isEmpty()) return false
+        val single = items.size == 1
+        var found = false
+        for (item in items) {
+            val lower = item.name.lowercase()
+            val isArchive = ARCHIVE_REGEX.containsMatchIn(lower)
+            val childName = cleanGoFileName(item.name)
+            val primary = when {
+                isArchive -> childName.ifBlank { fileName }
+                single && fileName.isNotBlank() -> fileName
+                else -> childName.ifBlank { fileName }
             }
+            val badge = linkBadge(item.link, primary)
+            val mode = if (badge == "M3U8 / HLS") "Watch" else "Download"
+            val sizeText = if (item.size > 0) formatBytes(item.size) else sizeLabel.ifBlank { extractSizeLabel(item.name).orEmpty() }
+            val fileQuality = if (isArchive) quality else qualityFromText(primary, item.name, fileName).let {
+                if (it != Qualities.Unknown.value) it else quality
+            }
+            callback(newExtractorLink(
+                source = "MoviesMod · $serverLabel [$mode] [$badge]",
+                name = buildLinkName(primary, serverLabel, sizeText, mode, badge),
+                url = item.link,
+                type = if (badge == "M3U8 / HLS") ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            ) {
+                this.referer = "https://gofile.io/"
+                this.quality = fileQuality
+                this.headers = mapOf(
+                    "Cookie" to "accountToken=$token",
+                    "User-Agent" to UA,
+                    "Referer" to "https://gofile.io/"
+                )
+            })
+            found = true
         }
         return found
     }
@@ -336,6 +485,12 @@ class MoviesMod : MainAPI() {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
+    private fun cleanGoFileName(name: String): String {
+        var clean = SPACES_REGEX.replace(name.trim(), " ")
+        clean = clean.replace(Regex("""^\d{1,8}[_-]\s*"""), "").trim()
+        return clean
+    }
+
     private suspend fun resolveGenericPage(
         url: String,
         referer: String,
@@ -344,22 +499,30 @@ class MoviesMod : MainAPI() {
         quality: Int,
         callback: (ExtractorLink) -> Unit,
         depth: Int = 0,
-        fileName: String = ""
+        fileName: String = "",
+        sizeLabel: String = ""
     ): Boolean {
         if (depth > 2) return false
-        val res = runCatching { app.get(url, headers = baseHeaders(), referer = referer) }.getOrNull() ?: return false
+        val res = runCatching {
+            app.get(url, headers = baseHeaders(), referer = referer, timeout = 35)
+        }.getOrNull() ?: return false
         val finalUrl = res.url
         val host = hostOf(finalUrl)
         if (isDirectMedia(finalUrl, host)) {
-            emitLink(callback, serverLabel, label, finalUrl, quality, referer, fileName)
+            val finalSize = sizeLabel.ifBlank {
+                if (ARCHIVE_REGEX.containsMatchIn(finalUrl) || ARCHIVE_REGEX.containsMatchIn(label)) {
+                    probeSize(finalUrl, referer)
+                } else ""
+            }
+            emitLink(callback, serverLabel, label, finalUrl, quality, referer, fileName, finalSize)
             return true
         }
         val html = res.text
         val plain = html.replace("\\/", "/")
         val links = MEDIA_URL_REGEX.findAll(plain).map { it.value }.distinct().toList()
         if (links.isNotEmpty()) {
-            links.take(6).forEach { link ->
-                emitLink(callback, serverLabel, label, link, quality, finalUrl, fileName)
+            links.take(8).forEach { link ->
+                emitLink(callback, serverLabel, label, link, quality, finalUrl, fileName, sizeLabel)
             }
             return true
         }
@@ -373,8 +536,10 @@ class MoviesMod : MainAPI() {
             val h = absoluteUrl(finalUrl, a.attr("href"))
             val lower = h.lowercase()
             if (h.startsWith("http") && (
-                    lower.contains("hubcloud") || lower.contains("gdflix") || lower.contains("buzzheavier") ||
-                        lower.contains("gamerxy") || lower.contains("hubcdn") || lower.contains(".mkv") || lower.contains(".mp4")
+                    lower.contains("hubcloud") || lower.contains("gdflix") || lower.contains("gofile") ||
+                        lower.contains("pixeldrain") || lower.contains("buzzheavier") || lower.contains("gamerxy") ||
+                        lower.contains("hubcdn") || lower.contains(".mkv") || lower.contains(".mp4") ||
+                        lower.contains(".zip") || lower.contains(".rar") || lower.contains(".7z")
                     )
             ) {
                 next.add(h)
@@ -382,8 +547,11 @@ class MoviesMod : MainAPI() {
         }
         if (next.isEmpty()) return false
         var any = false
-        next.take(3).forEach { nextUrl ->
-            if (nextUrl != finalUrl && resolveGenericPage(nextUrl, finalUrl, serverLabel, label, quality, callback, depth + 1, fileName)) {
+        next.take(4).forEach { nextUrl ->
+            if (nextUrl != finalUrl && resolveGenericPage(
+                    nextUrl, finalUrl, serverLabel, label, quality, callback, depth + 1, fileName, sizeLabel
+                )
+            ) {
                 any = true
             }
         }
@@ -397,15 +565,18 @@ class MoviesMod : MainAPI() {
         url: String,
         quality: Int,
         referer: String?,
-        fileName: String = ""
+        fileName: String = "",
+        sizeLabel: String = ""
     ) {
         val badge = linkBadge(url, fileName)
         val isM3u8 = badge == "M3U8 / HLS"
+        val mode = if (isM3u8) "Watch" else "Download"
+        val primary = fileName.ifBlank { label }.ifBlank { "Video" }
         val headers = mutableMapOf("User-Agent" to UA)
         if (!referer.isNullOrBlank()) headers["Referer"] = referer
         callback(newExtractorLink(
-            source = "MoviesMod · $serverLabel [$badge]",
-            name = "$serverLabel · $label · [$badge]",
+            source = "MoviesMod · $serverLabel [$mode] [$badge]",
+            name = buildLinkName(primary, serverLabel, sizeLabel, mode, badge),
             url = url,
             type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
         ) {
@@ -413,6 +584,25 @@ class MoviesMod : MainAPI() {
             this.quality = quality
             this.headers = headers
         })
+    }
+
+    private fun buildLinkName(
+        fileLabel: String,
+        serverLabel: String,
+        sizeText: String,
+        mode: String,
+        badge: String
+    ): String {
+        val parts = mutableListOf<String>()
+        val cleanFile = SPACES_REGEX.replace(fileLabel.trim(), " ").ifBlank { "Video" }
+        parts.add(cleanFile)
+        if (serverLabel.isNotBlank() && !cleanFile.contains(serverLabel, ignoreCase = true)) {
+            parts.add(serverLabel)
+        }
+        if (sizeText.isNotBlank()) parts.add(sizeText)
+        parts.add("[$mode]")
+        parts.add("[$badge]")
+        return parts.joinToString(" · ")
     }
 
     private fun linkBadge(url: String, fileName: String = ""): String {
@@ -425,6 +615,9 @@ class MoviesMod : MainAPI() {
             cleanUrl.endsWith(".webm") || cleanName.endsWith(".webm") -> "WEBM"
             cleanUrl.endsWith(".mov") || cleanName.endsWith(".mov") -> "MOV"
             cleanUrl.endsWith(".avi") || cleanName.endsWith(".avi") -> "AVI"
+            cleanUrl.endsWith(".zip") || cleanName.endsWith(".zip") -> "ZIP"
+            cleanUrl.endsWith(".rar") || cleanName.endsWith(".rar") -> "RAR"
+            cleanUrl.endsWith(".7z") || cleanName.endsWith(".7z") -> "7Z"
             else -> "VIDEO"
         }
     }
@@ -437,7 +630,8 @@ class MoviesMod : MainAPI() {
             lowerHost.contains("video-gen.xyz")
         ) return true
         return path.endsWith(".mkv") || path.endsWith(".mp4") || path.endsWith(".m3u8") ||
-            path.endsWith(".webm") || path.endsWith(".mov") || path.endsWith(".avi")
+            path.endsWith(".webm") || path.endsWith(".mov") || path.endsWith(".avi") ||
+            path.endsWith(".zip") || path.endsWith(".rar") || path.endsWith(".7z")
     }
 
     private fun hostOf(url: String): String {
@@ -453,7 +647,7 @@ class MoviesMod : MainAPI() {
 
     private fun displayLabel(rowLabel: String, fileName: String): String {
         val base = rowLabel.ifBlank { fileName }
-        return base.ifBlank { "Watch" }
+        return base.ifBlank { "Video" }
     }
 
     private fun cleanRowLabel(raw: String): String {
@@ -462,6 +656,25 @@ class MoviesMod : MainAPI() {
             .replace("}", "")
             .let { SPACES_REGEX.replace(it, " ") }
             .trim()
+    }
+
+    private fun extractSizeLabel(text: String): String? {
+        val match = SIZE_REGEX.find(text) ?: return null
+        val number = match.groupValues[1]
+        val unit = match.groupValues[2].uppercase(Locale.US)
+        return "$number $unit"
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes <= 0L) return ""
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        var value = bytes.toDouble()
+        var index = 0
+        while (value >= 1024.0 && index < units.lastIndex) {
+            value /= 1024.0
+            index++
+        }
+        return if (index == 0) "$bytes ${units[index]}" else String.format(Locale.US, "%.2f %s", value, units[index])
     }
 
     private fun qualityFromText(vararg texts: String): Int {

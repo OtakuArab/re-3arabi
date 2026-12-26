@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 cloudstream {
     description = "3ashiq | قصة عشق - مسلسلات تركية مترجمة ومدبلجة وأفلام تركية بجميع السيرفرات"

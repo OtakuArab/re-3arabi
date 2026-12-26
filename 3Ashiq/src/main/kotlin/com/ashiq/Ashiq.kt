@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.fixUrl
 import com.lagradost.cloudstream3.mainPageOf
@@ -43,6 +44,11 @@ class Ashiq : MainAPI() {
         "$mainUrl/w-mvs/" to "أفلام تركية"
     )
 
+    private data class ServerTarget(
+        val label: String,
+        val embedUrl: String
+    )
+
     companion object {
         private const val TAG = "3Ashiq"
         private const val UA =
@@ -58,6 +64,15 @@ class Ashiq : MainAPI() {
         private val DM_REGEX = Regex("""(?:dailymotion\.com/(?:embed/)?video/|dai\.ly/)([A-Za-z0-9]+)""")
         private val RESOLUTION_REGEX = Regex("""RESOLUTION=(\d+)x(\d+)""")
         private val NAME_REGEX = Regex("""NAME="([^"]+)"""")
+        private val SEE_PASS_REGEX = Regex("""see_pass=([^;,\s]+)""")
+        private val EPISODE_SERIES_REGEX = Regex("""-(?:season|sezon|seaason)-\d+-episode-.*$""", RegexOption.IGNORE_CASE)
+        private val EPISODE_MARK_REGEX = Regex("""-episode-.*$""", RegexOption.IGNORE_CASE)
+        private val EPISODE_TITLE_CLEAN_REGEX = Regex("""\s*(?:الحلقة|حلقة)\s*\d+.*$""")
+        private val SEARCH_SPLIT_REGEX = Regex("""[^\p{L}\p{N}]+""")
+        private val SEARCH_STOP_WORDS = setOf(
+            "في", "من", "على", "الى", "إلى", "عن", "مع", "او", "أو", "مسلسل", "فيلم",
+            "حلقة", "الحلقة", "مترجم", "مدبلج", "كامل", "the", "and", "for", "with"
+        )
         private val UKRCDN_FALLBACK_HOSTS = listOf(
             "s2.ukrcdn.xyz",
             "s3.ukrcdn.xyz",
@@ -107,6 +122,33 @@ class Ashiq : MainAPI() {
         return null
     }
 
+    private suspend fun fetchWatchPage(watchUrl: String): Pair<String, String?>? {
+        var lastError: Exception? = null
+        var lastCode = 0
+        for (attempt in 0 until 3) {
+            try {
+                val res = app.get(
+                    url = watchUrl,
+                    headers = baseHeaders(),
+                    referer = "$mainUrl/",
+                    timeout = 45
+                )
+                if (res.code in 200..299) {
+                    val cookie = res.cookies["see_pass"]?.takeIf { it.isNotBlank() }
+                        ?: SEE_PASS_REGEX.find(res.headers["set-cookie"].orEmpty())?.groupValues?.getOrNull(1)
+                    return res.text to cookie
+                }
+                lastCode = res.code
+                if (res.code == 404 || res.code == 410) return null
+            } catch (e: Exception) {
+                lastError = e
+            }
+            if (attempt < 2) delay(700L * (attempt + 1))
+        }
+        Log.e(TAG, "fetchWatchPage failed: $watchUrl code=$lastCode err=${lastError?.message}")
+        return null
+    }
+
     private fun Element.toSearchResponse(): SearchResponse? {
         val link = selectFirst("a[href]") ?: return null
         val rawHref = link.attr("href").trim().takeIf { it.isNotBlank() } ?: return null
@@ -129,22 +171,152 @@ class Ashiq : MainAPI() {
         }
     }
 
+    private suspend fun cardsToSearchResponses(cards: List<Element>): List<SearchResponse> {
+        val episodeEntries = linkedMapOf<String, Pair<Element, String>>()
+        for (card in cards) {
+            val link = card.selectFirst("a[href]") ?: continue
+            val rawHref = link.attr("href").trim()
+            if (rawHref.isBlank()) continue
+            val href = fixUrl(rawHref)
+            if (!href.contains("/watch/episodes/")) continue
+            val key = episodeSeriesPrefix(href) ?: href
+            episodeEntries.putIfAbsent(key, card to href)
+        }
+        val resolvedEntries = episodeEntries.entries.toList().amap { entry ->
+            val key = entry.key
+            val (card, href) = entry.value
+            val prefix = if (key == href) null else key
+            key to resolveSeriesFromEpisode(prefix, card, href)
+        }.toMap()
+        val result = mutableListOf<SearchResponse>()
+        val seen = linkedSetOf<String>()
+        for (card in cards) {
+            val link = card.selectFirst("a[href]") ?: continue
+            val rawHref = link.attr("href").trim()
+            if (rawHref.isBlank()) continue
+            val href = fixUrl(rawHref)
+            val item = if (href.contains("/watch/episodes/")) {
+                val key = episodeSeriesPrefix(href) ?: href
+                resolvedEntries[key]
+            } else {
+                card.toSearchResponse()
+            } ?: continue
+            if (seen.add(item.url)) result.add(item)
+        }
+        return result
+    }
+
+    private fun episodeSeriesPrefix(href: String): String? {
+        val slug = href.substringAfter("/watch/episodes/", "")
+            .substringBefore("/")
+            .substringBefore("?")
+            .trim()
+            .trim('/')
+        if (slug.isBlank()) return null
+        EPISODE_SERIES_REGEX.find(slug)?.let { match ->
+            val prefix = slug.substring(0, match.range.first).trim('-')
+            if (prefix.isNotBlank()) return prefix
+        }
+        EPISODE_MARK_REGEX.find(slug)?.let { match ->
+            val prefix = slug.substring(0, match.range.first).trim('-')
+            if (prefix.isNotBlank()) return prefix
+        }
+        return null
+    }
+
+    private fun cleanSeriesFallbackTitle(raw: String): String {
+        val stripped = EPISODE_TITLE_CLEAN_REGEX.replace(raw.trim(), "")
+            .trim()
+            .trimEnd('-', '–', '|', ' ')
+            .trim()
+        return stripped.ifBlank { raw.trim() }
+    }
+
+    private suspend fun resolveSeriesFromEpisode(prefix: String?, card: Element, episodeHref: String): SearchResponse? {
+        val link = card.selectFirst("a[href]")
+        val rawTitle = link?.attr("title")?.trim().orEmpty().ifBlank {
+            card.selectFirst(".ep-title, h2, h3")?.text()?.trim().orEmpty()
+        }
+        var fallbackTitle = cleanSeriesFallbackTitle(rawTitle).ifBlank { "مسلسل" }
+        var fallbackPoster = card.selectFirst("img")?.let { bestImageSource(it) }?.let { fixUrl(it) }
+        var seriesUrl = if (!prefix.isNullOrBlank()) "$mainUrl/watch/tvshows/$prefix/" else ""
+        var html = if (seriesUrl.isNotBlank()) fetchHtml(seriesUrl) else null
+
+        if (html == null && episodeHref.isNotBlank()) {
+            val episodeUrl = fixUrl(episodeHref)
+            val episodeHtml = fetchHtml(episodeUrl)
+            if (episodeHtml != null) {
+                val episodeDoc = Jsoup.parse(episodeHtml, episodeUrl)
+                val seriesLink = episodeDoc.selectFirst("div.hero-info a[href*=\"/watch/tvshows/\"]")
+                    ?: episodeDoc.selectFirst("a[href*=\"/watch/tvshows/\"]:not(.btn-secondary)")
+                val seriesHref = seriesLink?.attr("href")?.trim()?.takeIf { it.isNotBlank() }
+                if (seriesHref != null) {
+                    seriesUrl = fixUrl(seriesHref.substringBefore("#"))
+                    fallbackTitle = seriesLink.text().trim().ifBlank { fallbackTitle }
+                    episodeDoc.selectFirst("meta[property=og:image]")?.attr("content")?.trim()
+                        ?.takeIf { it.isNotBlank() }?.let { fallbackPoster = fixUrl(it) }
+                    html = fetchHtml(seriesUrl)
+                }
+            }
+        }
+
+        if (html == null) {
+            if (seriesUrl.isBlank()) seriesUrl = fixUrl(episodeHref)
+            return newTvSeriesSearchResponse(fallbackTitle, seriesUrl, TvType.TvSeries) {
+                this.posterUrl = fallbackPoster
+            }
+        }
+        val doc = Jsoup.parse(html, seriesUrl)
+        val canonical = doc.selectFirst("link[rel=canonical]")?.attr("href")?.trim()
+            ?.takeIf { it.startsWith("http") && it.contains("/watch/tvshows/") }
+            ?: doc.selectFirst("meta[property=og:url]")?.attr("content")?.trim()
+                ?.takeIf { it.startsWith("http") && it.contains("/watch/tvshows/") }
+            ?: seriesUrl
+        val finalUrl = fixUrl(canonical)
+        val ogTitle = doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
+            ?.substringBefore(" - قصة عشق")?.trim()?.takeIf { it.isNotBlank() }
+        val pageTitle = doc.selectFirst("h1.hero-title")?.text()?.trim()?.takeIf { it.isNotBlank() } ?: ogTitle
+        val title = pageTitle?.takeIf { it.isNotBlank() } ?: fallbackTitle
+        val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")?.trim()
+            ?.takeIf { it.isNotBlank() }?.let { fixUrl(it) } ?: fallbackPoster
+        return newTvSeriesSearchResponse(title, finalUrl, TvType.TvSeries) {
+            this.posterUrl = poster
+        }
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = if (page <= 1) request.data else "${request.data}page/$page/"
         val html = fetchHtml(url)
         if (html == null) return newHomePageResponse(request.name, emptyList(), false)
         val doc = Jsoup.parse(html, mainUrl)
-        val items = doc.select("article.ep-card").mapNotNull { it.toSearchResponse() }.distinctBy { it.url }
+        val items = cardsToSearchResponses(doc.select("article.ep-card"))
         return newHomePageResponse(request.name, items, items.isNotEmpty())
+    }
+
+    private suspend fun fetchSearchCards(query: String): List<Element> {
+        val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+        val html = fetchHtml("$mainUrl/search/$encoded/") ?: return emptyList()
+        return Jsoup.parse(html, mainUrl).select("article.ep-card")
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isBlank()) return emptyList()
-        val encoded = URLEncoder.encode(q, "UTF-8").replace("+", "%20")
-        val html = fetchHtml("$mainUrl/search/$encoded/") ?: return emptyList()
-        val doc = Jsoup.parse(html, mainUrl)
-        return doc.select("article.ep-card").mapNotNull { it.toSearchResponse() }.distinctBy { it.url }
+        val direct = fetchSearchCards(q)
+        if (direct.isNotEmpty()) return cardsToSearchResponses(direct)
+        val tokens = q.lowercase().split(SEARCH_SPLIT_REGEX)
+            .filter { it.length >= 3 && it !in SEARCH_STOP_WORDS }
+            .distinct()
+            .take(3)
+        if (tokens.isEmpty()) return emptyList()
+        val merged = linkedMapOf<String, Element>()
+        for (token in tokens) {
+            fetchSearchCards(token).forEach { card ->
+                val href = card.selectFirst("a[href]")?.attr("href")?.trim().orEmpty()
+                if (href.isNotBlank()) merged.putIfAbsent(fixUrl(href), card)
+            }
+        }
+        return cardsToSearchResponses(merged.values.toList())
     }
 
     override suspend fun load(url: String): LoadResponse {
@@ -210,6 +382,29 @@ class Ashiq : MainAPI() {
         }
     }
 
+    private fun parseServerTargets(seeHtml: String?): List<ServerTarget> {
+        if (seeHtml.isNullOrBlank()) return emptyList()
+        val doc = Jsoup.parse(seeHtml, mainUrl)
+        val targets = mutableListOf<ServerTarget>()
+        val seen = linkedSetOf<String>()
+        doc.select("#player_servers .server_nth").forEachIndexed { index, btn ->
+            val nume = btn.attr("data-nume").trim()
+            val post = btn.attr("data-post").trim()
+            val type = btn.attr("data-type").trim().lowercase()
+            val label = btn.selectFirst(".server_nth__name")?.text()?.trim()
+                ?.takeIf { it.isNotBlank() } ?: "سيرفر ${index + 1}"
+            if (nume.isBlank() || post.isBlank()) return@forEachIndexed
+            val kind = if (type == "tv" || type == "2") "2" else "1"
+            val embedUrl = "$mainUrl/embed/$nume/$post/$kind/"
+            if (seen.add(embedUrl)) targets.add(ServerTarget(label, embedUrl))
+        }
+        val defaultSrc = doc.selectFirst("#iframe_player[data-src]")?.attr("data-src")?.trim().orEmpty()
+        if (defaultSrc.startsWith("http") && seen.add(defaultSrc)) {
+            targets.add(ServerTarget(targets.firstOrNull()?.label ?: "السيرفر الرئيسي", defaultSrc))
+        }
+        return targets
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -218,18 +413,41 @@ class Ashiq : MainAPI() {
     ): Boolean {
         val watchUrl = data.trim()
         if (watchUrl.isBlank()) return false
-        val html = fetchHtml(watchUrl) ?: return false
-        val plainHtml = html.replace("\\/", "/")
-        val embedUrls = linkedSetOf<String>()
-        EMBED_LINK_REGEX.findAll(plainHtml).forEach { embedUrls.add(it.value) }
-        if (embedUrls.isEmpty()) {
+        val watch = fetchWatchPage(watchUrl) ?: return false
+        val watchHtml = watch.first
+        val seePass = watch.second
+        val seeUrl = watchUrl.trimEnd('/') + "/see/"
+        val seeHeaders = if (!seePass.isNullOrBlank()) mapOf("Cookie" to "see_pass=$seePass") else emptyMap()
+        val seeHtml = fetchHtml(seeUrl, referer = watchUrl, extraHeaders = seeHeaders)
+
+        val targets = linkedMapOf<String, ServerTarget>()
+        parseServerTargets(seeHtml).forEach { target -> targets.putIfAbsent(target.embedUrl, target) }
+
+        val fallbackEmbeds = linkedSetOf<String>()
+        EMBED_LINK_REGEX.findAll(watchHtml.replace("\\/", "/")).forEach { fallbackEmbeds.add(it.value) }
+        if (!seeHtml.isNullOrBlank()) {
+            EMBED_LINK_REGEX.findAll(seeHtml.replace("\\/", "/")).forEach { fallbackEmbeds.add(it.value) }
+        }
+        fallbackEmbeds.forEachIndexed { index, embedUrl ->
+            if (!targets.containsKey(embedUrl)) {
+                val label = if (targets.isEmpty()) {
+                    if (index == 0) "السيرفر الرئيسي" else "سيرفر ${index + 1}"
+                } else {
+                    "سيرفر إضافي ${index + 1}"
+                }
+                targets[embedUrl] = ServerTarget(label, embedUrl)
+            }
+        }
+        if (targets.isEmpty()) {
             Log.e(TAG, "No embed urls for $watchUrl")
             return false
         }
         var found = false
-        for (embedUrl in embedUrls) {
-            val ok = runCatching { processEmbed(embedUrl, watchUrl, callback) }.getOrElse { e ->
-                Log.e(TAG, "embed error $embedUrl: ${e.message}")
+        for (target in targets.values) {
+            val ok = runCatching {
+                processEmbed(target.embedUrl, watchUrl, target.label, callback)
+            }.getOrElse { e ->
+                Log.e(TAG, "embed error ${target.embedUrl}: ${e.message}")
                 false
             }
             if (ok) found = true
@@ -240,6 +458,7 @@ class Ashiq : MainAPI() {
     private suspend fun processEmbed(
         embedUrl: String,
         watchUrl: String,
+        serverLabel: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val embedHtml = fetchHtml(embedUrl, referer = watchUrl) ?: return false
@@ -250,7 +469,7 @@ class Ashiq : MainAPI() {
         doc.select("iframe[src]").forEach { frame ->
             val src = absoluteUrl(embedUrl, frame.attr("src"))
             if (src.startsWith("http") && seenIframes.add(src)) {
-                val ok = runCatching { processIframe(src, embedUrl, callback) }.getOrElse { e ->
+                val ok = runCatching { processIframe(src, embedUrl, serverLabel, callback) }.getOrElse { e ->
                     Log.e(TAG, "iframe error $src: ${e.message}")
                     false
                 }
@@ -267,7 +486,7 @@ class Ashiq : MainAPI() {
             DM_REGEX.findAll(embedHtml.replace("\\/", "/")).forEach { dmIds.add(it.groupValues[1]) }
         }
         for (id in dmIds) {
-            val ok = runCatching { extractDailymotion(id, callback) }.getOrElse { e ->
+            val ok = runCatching { extractDailymotion(id, serverLabel, callback) }.getOrElse { e ->
                 Log.e(TAG, "dailymotion error $id: ${e.message}")
                 false
             }
@@ -277,7 +496,7 @@ class Ashiq : MainAPI() {
         doc.select("video[src], video source[src]").forEach { el ->
             val src = absoluteUrl(embedUrl, el.attr("src"))
             if (src.startsWith("http")) {
-                emit(callback, "سيرفر 3ashiq", src, referer = embedUrl)
+                emit(callback, composeServer(serverLabel, "مباشر"), src, referer = embedUrl)
                 any = true
             }
         }
@@ -288,23 +507,26 @@ class Ashiq : MainAPI() {
     private suspend fun processIframe(
         src: String,
         embedUrl: String,
+        serverLabel: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val host = hostOf(src)
         return when {
-            host.contains("ukrcdn") -> extractUkrcdn(src, embedUrl, callback)
-            host.contains("miravd") || host.contains("mwdy") -> extractMiravd(src, embedUrl, callback)
+            host.contains("ukrcdn") -> extractUkrcdn(src, embedUrl, serverLabel, callback)
+            host.contains("miravd") || host.contains("mwdy") || host.contains("grzcdn") ->
+                extractMiravd(src, embedUrl, serverLabel, callback)
             host.contains("dailymotion") -> {
                 val id = DM_REGEX.find(src)?.groupValues?.getOrNull(1)
-                if (id.isNullOrBlank()) false else extractDailymotion(id, callback)
+                if (id.isNullOrBlank()) false else extractDailymotion(id, serverLabel, callback)
             }
-            else -> extractGeneric(src, embedUrl, callback)
+            else -> extractGeneric(src, embedUrl, serverLabel, callback)
         }
     }
 
     private suspend fun extractUkrcdn(
         iframeUrl: String,
         embedUrl: String,
+        serverLabel: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val links = linkedSetOf<String>()
@@ -339,16 +561,14 @@ class Ashiq : MainAPI() {
             if (attempt < 2) delay(500L * (attempt + 1))
         }
         if (links.isEmpty()) return false
+        val label = composeServer(serverLabel, "ukrcdn")
         links.forEach { link ->
             val working = resolveUkrcdnLink(link)
-            emit(callback, "سيرفر ukrcdn", working, referer = "https://ukrcdn.club/")
+            emit(callback, label, working, referer = "https://ukrcdn.club/")
         }
         return true
     }
 
-    // The playback API sometimes returns a node subdomain that has no working DNS record
-    // (e.g. s4 / s10). The signed path is valid on every healthy node, so probe the
-    // original URL and fall back to the known working nodes when needed.
     private suspend fun resolveUkrcdnLink(url: String): String {
         if (probeUrl(url)) return url
         val host = hostOf(url)
@@ -383,6 +603,7 @@ class Ashiq : MainAPI() {
     private suspend fun extractMiravd(
         iframeUrl: String,
         embedUrl: String,
+        serverLabel: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val html = fetchHtml(iframeUrl, referer = embedUrl) ?: return false
@@ -405,15 +626,24 @@ class Ashiq : MainAPI() {
             }
         }
         if (links.isEmpty()) return false
-        val host = hostOf(iframeUrl).ifBlank { "miravd.com" }
-        val serverName = if (host.contains("mwdy")) "سيرفر mwdy" else "سيرفر miravd"
+        val iframeHost = hostOf(iframeUrl).ifBlank { "miravd.com" }
         links.forEach { link ->
-            emit(callback, serverName, link, referer = "https://$host/")
+            val linkHost = hostOf(link)
+            val hostTag = when {
+                iframeHost.contains("mwdy") || linkHost.contains("mwdy") -> "mwdy"
+                iframeHost.contains("grzcdn") || linkHost.contains("grzcdn") -> "miravd · grzcdn"
+                else -> "miravd"
+            }
+            emit(callback, composeServer(serverLabel, hostTag), link, referer = "https://$iframeHost/")
         }
         return true
     }
 
-    private suspend fun extractDailymotion(videoId: String, callback: (ExtractorLink) -> Unit): Boolean {
+    private suspend fun extractDailymotion(
+        videoId: String,
+        serverLabel: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
         val metaUrl = "https://www.dailymotion.com/player/metadata/video/$videoId" +
             "?embedder=https%3A%2F%2F3ashiq.com&referrer=https%3A%2F%2F3ashiq.com%2F"
         val body = runCatching {
@@ -440,6 +670,7 @@ class Ashiq : MainAPI() {
             "Origin" to "https://www.dailymotion.com",
             "Referer" to "https://www.dailymotion.com/"
         )
+        val baseLabel = composeServer(serverLabel, "dailymotion")
         val keys = qualities.keys()
         while (keys.hasNext()) {
             val key = keys.next()
@@ -449,9 +680,6 @@ class Ashiq : MainAPI() {
                 .firstOrNull() ?: continue
             if (!seen.add(url)) continue
             val keyQuality = if (key.equals("auto", true)) Qualities.Unknown.value else key.toIntOrNull() ?: Qualities.Unknown.value
-            // Dailymotion's CDN rejects the master manifest unless Origin + Range are sent
-            // (403 otherwise), so resolve the master playlist ourselves and emit the variant
-            // playlists which play fine with normal headers.
             val master = runCatching {
                 app.get(
                     url,
@@ -467,9 +695,10 @@ class Ashiq : MainAPI() {
             }
             if (variants.isNotEmpty()) {
                 variants.forEach { (variantUrl, height) ->
+                    val label = if (height > 0) "$baseLabel · ${height}p" else baseLabel
                     emit(
                         callback,
-                        "سيرفر Dailymotion",
+                        label,
                         variantUrl,
                         referer = "https://www.dailymotion.com/",
                         quality = if (height > 0) height else keyQuality,
@@ -480,7 +709,7 @@ class Ashiq : MainAPI() {
             } else {
                 emit(
                     callback,
-                    "سيرفر Dailymotion",
+                    baseLabel,
                     url,
                     referer = "https://www.dailymotion.com/",
                     quality = keyQuality,
@@ -518,6 +747,7 @@ class Ashiq : MainAPI() {
     private suspend fun extractGeneric(
         iframeUrl: String,
         embedUrl: String,
+        serverLabel: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val html = fetchHtml(iframeUrl, referer = embedUrl) ?: return false
@@ -536,8 +766,9 @@ class Ashiq : MainAPI() {
         }
         if (links.isEmpty()) return false
         val host = hostOf(iframeUrl).ifBlank { "external" }
-        links.take(4).forEach { link ->
-            emit(callback, "سيرفر $host", link, referer = "https://$host/")
+        val label = composeServer(serverLabel, host)
+        links.take(6).forEach { link ->
+            emit(callback, label, link, referer = "https://$host/")
         }
         return true
     }
@@ -588,6 +819,14 @@ class Ashiq : MainAPI() {
         return sb.toString()
     }
 
+    private fun composeServer(serverLabel: String, hostLabel: String): String {
+        val server = serverLabel.trim()
+        val host = hostLabel.trim()
+        if (server.isBlank()) return host
+        if (host.isBlank() || server.contains(host, ignoreCase = true)) return server
+        return "$server · $host"
+    }
+
     private suspend fun emit(
         callback: (ExtractorLink) -> Unit,
         server: String,
@@ -599,13 +838,14 @@ class Ashiq : MainAPI() {
         val cleanUrl = url.trim()
         if (cleanUrl.isBlank()) return
         val badge = linkBadge(cleanUrl)
+        val mode = "Watch"
         val isM3u8 = badge == "M3U8 / HLS"
         val finalHeaders = mutableMapOf("User-Agent" to UA)
         if (!referer.isNullOrBlank()) finalHeaders["Referer"] = referer
         finalHeaders.putAll(headers)
         callback(newExtractorLink(
-            source = "3ashiq · $server [$badge]",
-            name = "$server · [$badge]",
+            source = "3ashiq · $server [$mode] [$badge]",
+            name = "$server · [$mode] [$badge]",
             url = cleanUrl,
             type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
         ) {
