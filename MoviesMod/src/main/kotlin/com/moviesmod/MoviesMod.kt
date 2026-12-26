@@ -79,7 +79,7 @@ class MoviesMod : MainAPI() {
         private val TITLE_PREFIX_REGEX =
             Regex("""^(?:(?:4K|2K|UHD|FHD|HD|HQ|CAM|HDCAM|HDTC|HDTS|PRE-?DVD)\s+)*Download\s+""", RegexOption.IGNORE_CASE)
         private val TITLE_STOP_REGEX = Regex(
-            """(?i)\s*(?:[\(\[]\s*)?\b(?:hindi|tamil|telugu|malayalam|kannada|english|urdu|punjabi|bollywood|hollywood|south|dual\s*audio|multi\s*audio|hqcam|hdcam|hdts|hdtc|hdtv|web-?dl|webrip|bluray|brrip|dvdrip|predvd|pre-?dvd|camrip|cam|x264|x265|hevc|esub|esubs|subbed|dubbed|480p|540p|720p|1080p|2160p|4k|2k|uhd|fhd|web\s*series|complete)\b.*$"""
+            """(?i)\s*(?:[\(\[]\s*)?\b(?:hindi|tamil|telugu|malayalam|kannada|english|urdu|punjabi|bollywood|hollywood|south|dual\s*audio|multi\s*audio|hqcam|hdcam|hdts|hdtc|hdtv|web-?dl|webrip|bluray|brrip|dvdrip|predvd|pre-?dvd|camrip|cam|x264|x265|hevc|esub|esubs|subbed|dubbed|480p|540p|720p|1080p|2160p|4k|2k|uhd|fhd|web\s*series|complete)\b"""
         )
         private val QUALITY_REGEX = Regex("""(?<!\d)(2160|1440|1080|720|480|360|240)p""", RegexOption.IGNORE_CASE)
         private val SPACES_REGEX = Regex("""\s+""")
@@ -110,7 +110,7 @@ class MoviesMod : MainAPI() {
         val normalized = SPACES_REGEX.replace(raw.trim(), " ")
         if (normalized.isBlank()) return ""
         var title = TITLE_PREFIX_REGEX.replace(normalized, "").trim()
-        TITLE_STOP_REGEX.findAll(title).firstOrNull { it.range.first > 0 }?.let { match ->
+        TITLE_STOP_REGEX.find(title, 1)?.let { match ->
             title = title.substring(0, match.range.first)
         }
         title = title.trim().trimEnd('-', ':', '|', '/', ',', '(', '[').trim()
