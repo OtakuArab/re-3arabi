@@ -496,7 +496,7 @@ class Ashiq : MainAPI() {
         doc.select("video[src], video source[src]").forEach { el ->
             val src = absoluteUrl(embedUrl, el.attr("src"))
             if (src.startsWith("http")) {
-                emit(callback, composeServer(serverLabel, "مباشر"), src, referer = embedUrl)
+                emit(callback, serverLabel, src, referer = embedUrl)
                 any = true
             }
         }
@@ -629,11 +629,7 @@ class Ashiq : MainAPI() {
         val iframeHost = hostOf(iframeUrl).ifBlank { "miravd.com" }
         links.forEach { link ->
             val linkHost = hostOf(link)
-            val hostTag = when {
-                iframeHost.contains("mwdy") || linkHost.contains("mwdy") -> "mwdy"
-                iframeHost.contains("grzcdn") || linkHost.contains("grzcdn") -> "miravd · grzcdn"
-                else -> "miravd"
-            }
+            val hostTag = if (iframeHost.contains("mwdy") || linkHost.contains("mwdy")) "mwdy" else "miravd"
             emit(callback, composeServer(serverLabel, hostTag), link, referer = "https://$iframeHost/")
         }
         return true
