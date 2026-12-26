@@ -14,7 +14,7 @@
 <p>انسخ الرابط والصقه في التطبيق أو اضغط على الصورة لتحميل الإضافات:</p>
 
 ```text
-https://raw.githubusercontent.com/Abodabodd/re-3arabi/refs/heads/main/repo.json
+https://raw.githubusercontent.com/OtakuArab/re-3arabi/refs/heads/main/repo.json
 ```
 
 <p align="left"><a href="https://abodabodd.github.io/testpage/"><img src="https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTbrCPMjoDiORDnpcSxcPa6g-7bWW31r6-BLQ&s" alt="Install Extensions" width="200"/></a></p>
