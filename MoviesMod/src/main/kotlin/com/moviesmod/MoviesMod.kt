@@ -1,6 +1,7 @@
 package com.moviesmod
 
 import android.util.Log
+import android.webkit.CookieManager
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
@@ -26,27 +27,36 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.NiceResponse
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
+import java.net.InetAddress
 import java.net.URI
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 class MoviesMod : MainAPI() {
-    // moviesmod.cfd is the mirror that answers plain HTTP requests (no Cloudflare challenge),
-    // so it is the primary source; moviesmod.ceo stays supported as a secondary source.
-    override var mainUrl = LEGACY_URL
+    // moviesmod.ceo is the real MoviesMod site (WordPress + Cloudflare); it is the primary source.
+    // moviesmod.sbs (modern mirror with direct MP4 links) and moviesmod.cfd (old mirror) are fallbacks.
+    override var mainUrl = CEO_URL
     override var name = "MoviesMod"
     override val hasMainPage = true
     override var lang = "en"
@@ -55,13 +65,29 @@ class MoviesMod : MainAPI() {
 
     override val mainPage = mainPageOf(
         "" to "الرئيسية",
-        "category.php?s=bollywood-movies" to "بوليوود",
-        "category.php?s=hollywood-movies" to "هوليوود",
-        "category.php?s=south-dubbed-movies" to "أفلام جنوبية مدبلجة",
-        "category.php?s=web-series" to "مسلسلات ويب",
-        "browse.php?type=year&v=2026" to "أفلام 2026",
-        "browse.php?type=year&v=2025" to "أفلام 2025",
-        "category.php?s=punjabi-movies" to "أفلام بنجابية"
+        "movies/" to "أفلام",
+        "web-series/" to "مسلسلات ويب",
+        "tv-series/" to "مسلسلات TV",
+        "movies/latest-released/" to "أحدث الأفلام",
+        "movies/hollywood/" to "هوليوود",
+        "movies/hindi-movies/" to "أفلام هندية",
+        "dual-audio/" to "ثنائية اللغة",
+        "multi-audio/" to "متعددة اللغات",
+        "anime/" to "أنمي",
+        "movies-by-genre/action/" to "أكشن",
+        "movies-by-genre/comedy/" to "كوميديا",
+        "movies-by-genre/horror/" to "رعب",
+        "tv-shows-by-genre/drama-series/" to "دراما TV",
+        "tv-shows-by-genre/comedy-series/" to "كوميديا TV",
+        "tv-shows-by-genre/crime-series/" to "جريمة TV",
+        "quality/480p/" to "جودة 480p",
+        "quality/720p/" to "جودة 720p",
+        "quality/1080p/" to "جودة 1080p",
+        "language/hindi/" to "لغة هندية",
+        "language/korean/" to "لغة كورية",
+        "language/arabian/" to "لغة عربية",
+        "year/2025/" to "أفلام 2025",
+        "year/2024/" to "أفلام 2024"
     )
 
     private val cloudflareKiller by lazy { CloudflareKiller() }
@@ -82,6 +108,66 @@ class MoviesMod : MainAPI() {
         val title: String = "",
         val sources: List<LinkSource> = emptyList()
     )
+
+    private data class FetchedPage(
+        val url: String,
+        val text: String,
+        val cookies: Map<String, String> = emptyMap()
+    ) {
+        val document: Document get() = Jsoup.parse(text, url)
+    }
+
+    private data class CeoEpisodeAnchor(
+        val episode: Int,
+        val label: String,
+        val url: String
+    )
+
+    private data class CeoParsedPage(
+        val batch: CeoEpisodeAnchor? = null,
+        val episodes: List<CeoEpisodeAnchor> = emptyList()
+    )
+
+    private data class CeoBlock(
+        val label: String,
+        val url: String,
+        val kind: String,
+        val button: String = "",
+        val season: Int? = null
+    )
+
+    private val modproCache = ConcurrentHashMap<String, Pair<FetchedPage, Long>>()
+
+    // links.modpro.blog is blocked by some ISP DNS resolvers while episodes.modpro.blog
+    // (same Cloudflare zone) resolves fine, so retry failed modpro lookups with those IPs.
+    private val modproDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val system = runCatching { Dns.SYSTEM.lookup(hostname) }.getOrNull()
+            if (!system.isNullOrEmpty()) return system
+            if (hostname.endsWith("modpro.blog")) {
+                for (fallbackHost in listOf("episodes.modpro.blog", "www.modpro.blog")) {
+                    val fallback = runCatching { Dns.SYSTEM.lookup(fallbackHost) }.getOrNull()
+                    if (!fallback.isNullOrEmpty()) return fallback
+                }
+                // Cloudflare IPs for the modpro.blog zone (SNI/Host stay the requested hostname).
+                val known = runCatching {
+                    listOf("104.21.4.20", "172.67.131.141").map { InetAddress.getByName(it) }
+                }.getOrNull()
+                if (!known.isNullOrEmpty()) return known
+            }
+            throw UnknownHostException("Unable to resolve $hostname")
+        }
+    }
+
+    private val modproClient by lazy {
+        OkHttpClient.Builder()
+            .dns(modproDns)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
     private data class RawSearchItem(
         val response: SearchResponse,
@@ -115,7 +201,10 @@ class MoviesMod : MainAPI() {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val LEGACY_URL = "https://moviesmod.cfd"
         private const val CEO_URL = "https://moviesmod.ceo"
-        private const val CEO_RETRY_COOLDOWN_MS = 10 * 60 * 1000L
+        private const val SBS_URL = "https://moviesmod.sbs"
+        private const val MMDL_URL = "https://mmdl.fun"
+        private const val CEO_RETRY_COOLDOWN_MS = 3 * 60 * 1000L
+        private const val MODPRO_CACHE_MS = 10 * 60 * 1000L
         private const val THENAUKRI_URL = "https://en.thenaukriadda.in"
         private const val DRIVESEED_URL = "https://driveseed.org"
         private const val JINA_URL = "https://r.jina.ai/"
@@ -126,6 +215,16 @@ class MoviesMod : MainAPI() {
         private const val GOFILE_BUCKET_MS = 14_400_000L
         private const val CHAIN_CONCURRENCY = 8
         private const val MAX_CHAIN_STEPS = 10
+        private val ADDED_EPISODE_REGEX =
+            Regex("""\s*\[\s*E\d+(?:\s*[-–]\s*E?\d+)?\s+Added\s*]""", RegexOption.IGNORE_CASE)
+        private val TRAILING_AUDIO_REGEX =
+            Regex("""\s*\(\s*(?:\p{L}+\s+)?Audio\s*\)\s*$""", RegexOption.IGNORE_CASE)
+        private val SERIES_TITLE_REGEX =
+            Regex("""(?i)(?:\(\s*season\b|\bseason\s*\d|\bS\d{1,2}\b)""")
+        private val SEASON_NUMBER_REGEX =
+            Regex("""(?i)(?:\bseason|\bS)\s*0*(\d{1,2})\b""")
+        private val EPISODE_LABEL_REGEX =
+            Regex("""(?i)\b(?:episode|ep\.?|e)\s*0*(\d{1,4})\b""")
         private val CLEAN_SERVER_REGEX = Regex("""[^\p{L}\p{N}()\[\].:+_\-&/\s]""")
         private val JS_REPLACE_REGEX = Regex("""location\.replace\(\s*["']([^"']+)["']\s*\)""")
         private val JS_HREF_REGEX = Regex("""location\.href\s*=\s*["']([^"']+)["']""")
@@ -149,6 +248,13 @@ class MoviesMod : MainAPI() {
             """(?i)\s*(?:[\(\[]\s*)?\b(?:hindi|tamil|telugu|malayalam|kannada|english|urdu|punjabi|bollywood|hollywood|south|dual\s*audio|multi\s*audio|hqcam|hdcam|hdts|hdtc|hdtv|web-?dl|webrip|bluray|brrip|dvdrip|predvd|pre-?dvd|camrip|cam|x264|x265|hevc|esub|esubs|subbed|dubbed|480p|540p|720p|1080p|2160p|4k|2k|uhd|fhd|web\s*series|complete)\b"""
         )
         private val QUALITY_REGEX = Regex("""(?<!\d)(2160|1440|1080|720|480|360|240)p""", RegexOption.IGNORE_CASE)
+        private val QUALITY_WORD_REGEX =
+            Regex("""(?<!\d)(?:2160p|1440p|1080p|720p|540p|480p|360p|4k|uhd)\b""", RegexOption.IGNORE_CASE)
+        private val BRACE_GROUP_REGEX = Regex("""\{([^}]+)}""")
+        private val ADDED_EPISODE_PAREN_REGEX =
+            Regex("""(?i)\s*\(\s*E\d+(?:\s*[-–]\s*E?\d+)?\s+Added\s*\)""")
+        private val EPS_MODPRO_HOST_REGEX = Regex("""(?i)modpro\.blog""")
+        private val SBS_EP_KEY_REGEX = Regex("""(?i)[?&]ep=S(\d{1,2})E(\d{1,4})\b""")
         private val SPACES_REGEX = Regex("""\s+""")
         private val SIZE_REGEX = Regex("""(?i)(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|B)\b""")
         private val ARCHIVE_REGEX = Regex("""\.(?:zip|rar|7z)(?:\?|$)""", RegexOption.IGNORE_CASE)
@@ -203,11 +309,22 @@ class MoviesMod : MainAPI() {
     }
 
     private suspend fun fetchCeoDocument(url: String, referer: String? = "$CEO_URL/"): Document? {
-        val res = fetchResponse(url, referer = referer) ?: return null
-        if (res.code !in 200..299) return null
-        val document = res.document
-        if (isCloudflareChallenge(document)) return null
-        return document
+        for (attempt in 0..1) {
+            val res = fetchResponse(url, referer = referer) ?: return null
+            if (res.code in 200..299) {
+                val document = res.document
+                if (!isCloudflareChallenge(document)) return document
+            }
+            // The saved cf_clearance may have expired or the network changed:
+            // drop both the in-memory cookies and the WebView cookie jar so the
+            // Cloudflare challenge is solved again on the next attempt.
+            if (attempt == 0) {
+                runCatching { cloudflareKiller.savedCookies.clear() }
+                runCatching { CookieManager.getInstance().removeAllCookies(null) }
+                delay(500)
+            }
+        }
+        return null
     }
 
     // Avoids stalling every request on the Cloudflare WebView when the .ceo site is unreachable.
@@ -287,8 +404,14 @@ class MoviesMod : MainAPI() {
         TITLE_STOP_REGEX.find(title, 1)?.let { match ->
             title = title.substring(0, match.range.first)
         }
+        title = ADDED_EPISODE_REGEX.replace(title, "")
+        title = TRAILING_AUDIO_REGEX.replace(title, "")
         title = title.trim().trimEnd('-', ':', '|', '/', ',', '(', '[').trim()
         return title.ifBlank { normalized }
+    }
+
+    private fun ceoTitleType(rawTitle: String): TvType {
+        return if (SERIES_TITLE_REGEX.containsMatchIn(rawTitle)) TvType.TvSeries else TvType.Movie
     }
 
     private fun Element.toSearchResponse(): SearchResponse? {
@@ -307,45 +430,137 @@ class MoviesMod : MainAPI() {
         }
     }
 
+    private fun ceoArticleRawTitle(article: Element): String {
+        val link = article.selectFirst("a.post-image[href], h2.title a[href], h2 a[href], a[href]")
+        return link?.attr("title")?.trim()?.takeIf { it.isNotBlank() }
+            ?: article.selectFirst("h2.title, h2")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: article.selectFirst("img[alt]")?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
+            ?: article.selectFirst("a[href]")?.text()?.trim().orEmpty()
+    }
+
     private fun Element.toCeoSearchResponse(): SearchResponse? {
-        val link = selectFirst("h2.title a[href], h2 a[href], a.post-image[href], a[href]") ?: return null
+        val link = selectFirst("a.post-image[href], h2.title a[href], h2 a[href], a[href]") ?: return null
         val rawHref = link.attr("href").trim().takeIf { it.isNotBlank() } ?: return null
-        val rawTitle = link.attr("title").trim().ifBlank { link.text().trim() }
-            .ifBlank { selectFirst("h2.title, h2")?.text()?.trim().orEmpty() }
-            .ifBlank { selectFirst("img[alt]")?.attr("alt")?.trim().orEmpty() }
-            .ifBlank { return null }
-        val title = cleanDisplayTitle(rawTitle)
+        val rawTitle = ceoArticleRawTitle(this).takeIf { it.isNotBlank() } ?: return null
+        val title = cleanDisplayTitle(rawTitle).ifBlank { rawTitle }
+        val poster = selectFirst("img.wp-post-image, img")?.let { img ->
+            img.attr("data-src").ifBlank { img.attr("src") }.trim()
+        }?.takeIf { it.isNotBlank() && !it.startsWith("data:") }?.let { absoluteUrl("$CEO_URL/", it) }
+
+        return newMovieSearchResponse(title, absoluteUrl("$CEO_URL/", rawHref), ceoTitleType(rawTitle)) {
+            this.posterUrl = poster
+        }
+    }
+
+    private fun sbsCardTitle(card: Element): String {
+        return card.selectFirst(".mo-title")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: card.selectFirst("a[href]")?.attr("title")?.trim()?.takeIf { it.isNotBlank() }
+            ?: card.text().trim()
+    }
+
+    private fun Element.toSbsSearchResponse(): SearchResponse? {
+        val link = selectFirst("a.mo-title[href], a.mo-poster[href], a[href]") ?: return null
+        val href = absoluteUrl("$SBS_URL/", link.attr("href").trim())
+        if (!href.startsWith("http")) return null
+        val rawTitle = sbsCardTitle(this).takeIf { it.isNotBlank() } ?: return null
+        val title = cleanDisplayTitle(rawTitle).ifBlank { rawTitle }
         val poster = selectFirst("img")?.let { img ->
             img.attr("data-src").ifBlank { img.attr("src") }.trim()
-        }?.takeIf { it.isNotBlank() }?.let { absoluteUrl("$CEO_URL/", it) }
-
-        return newMovieSearchResponse(title, absoluteUrl("$CEO_URL/", rawHref), TvType.Movie) {
+        }?.takeIf { it.isNotBlank() && !it.startsWith("data:") }?.let { absoluteUrl("$SBS_URL/", it) }
+        val type = if (SERIES_TITLE_REGEX.containsMatchIn(rawTitle)) TvType.TvSeries else TvType.Movie
+        return newMovieSearchResponse(title, href, type) {
             this.posterUrl = poster
         }
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val legacy = fetchLegacyMainPage(page, request.data)
-        if (legacy != null) {
-            return newHomePageResponse(request.name, legacy.items, legacy.hasNext)
+        // 1) moviesmod.ceo (Cloudflare solved through CloudflareKiller/WebView)
+        val ceo = runCatching { fetchCeoMainPage(page, request.data) }
+            .onFailure { Log.e(TAG, "ceo main page failed: ${it.message}") }
+            .getOrNull()
+        if (ceo != null && ceo.items.isNotEmpty()) {
+            return newHomePageResponse(request.name, ceo.items, ceo.hasNext)
         }
-
-        // .ceo fallback: Cloudflare-protected, only attempted when the mirror gives nothing.
-        val ceoUrl = if (page <= 1) "$CEO_URL/" else "$CEO_URL/page/$page/"
-        val document = fetchCeoDocumentSafe(ceoUrl, "$CEO_URL/")
-        if (document != null) {
-            val items = document.select("article.latestPost").mapNotNull { it.toCeoSearchResponse() }.distinctBy { it.url }
-            if (items.isNotEmpty()) {
-                val nextMarker = "/page/${page + 1}/"
-                val hasNext = document.select("a.next.page-numbers, a.nextpostslink, nav.pagination a, .pagination a").any { a ->
-                    val href = a.attr("href")
-                    val text = a.text().trim().lowercase()
-                    href.contains(nextMarker) || text == "next" || text == "›" || text == "»" || text == "التالي"
-                }
-                return newHomePageResponse(request.name, items, hasNext)
+        // 2) moviesmod.sbs mirror (no Cloudflare challenge, direct MP4 links)
+        val sbs = runCatching { fetchSbsMainPage(page, request.data) }
+            .onFailure { Log.e(TAG, "sbs main page failed: ${it.message}") }
+            .getOrNull()
+        if (sbs != null && sbs.items.isNotEmpty()) {
+            return newHomePageResponse(request.name, sbs.items, sbs.hasNext)
+        }
+        // 3) last resort: old moviesmod.cfd home page
+        if (request.data.isBlank()) {
+            val legacy = fetchLegacyMainPage(page, "")
+            if (legacy != null) {
+                return newHomePageResponse(request.name, legacy.items, legacy.hasNext)
             }
         }
         return newHomePageResponse(request.name, emptyList(), false)
+    }
+
+    private suspend fun fetchCeoMainPage(page: Int, tab: String): MainPageResult? {
+        val path = tab.trim().trim('/')
+        val base = if (path.isBlank()) "$CEO_URL/" else "$CEO_URL/$path/"
+        val url = if (page <= 1) base else "${base}page/$page/"
+        val document = fetchCeoDocumentSafe(url, "$CEO_URL/") ?: return null
+        val items = document.select("article.latestPost").mapNotNull { it.toCeoSearchResponse() }.distinctBy { it.url }
+        if (items.isEmpty()) return null
+        val nextMarker = "/page/${page + 1}/"
+        val hasNext = document.selectFirst("a.next.page-numbers[href], a.nextpostslink[href], .pagination a.next[href]") != null ||
+            document.select(".pagination a[href], .nav-links a[href]").any { a ->
+                val href = a.attr("href")
+                val text = a.text().trim().lowercase()
+                href.contains(nextMarker) || text == "next" || text == "›" || text == "»" || text == "التالي"
+            }
+        return MainPageResult(items, hasNext)
+    }
+
+    private fun sbsCategoryFor(tab: String): String {
+        return when (tab.trim().trim('/')) {
+            "web-series" -> "category/hindi-web-series"
+            "tv-series" -> "category/popular-tv-shows"
+            "movies/hollywood", "movies/hollywood/english-movies" -> "category/hollywood-english-movies"
+            "movies/hindi-movies" -> "category/bollywood-movies"
+            "dual-audio", "multi-audio" -> "category/hollywood-hindi-dubbed-movies"
+            "anime" -> "category/cartoon-movies"
+            "tv-shows-by-genre/drama-series" -> "category/popular-tv-shows"
+            else -> ""
+        }
+    }
+
+    private suspend fun sbsGetDocument(url: String): Pair<String, Document>? {
+        val res = runCatching {
+            app.get(url, headers = baseHeaders(), referer = "$SBS_URL/", timeout = 35)
+        }.onFailure { Log.e(TAG, "sbs get failed $url: ${it.message}") }.getOrNull() ?: return null
+        if (res.code !in 200..299) return null
+        val document = res.document
+        if (isCloudflareChallenge(document)) return null
+        return res.url.ifBlank { url } to document
+    }
+
+    private suspend fun fetchSbsMainPage(page: Int, tab: String): MainPageResult? {
+        val category = sbsCategoryFor(tab)
+        val base = if (category.isBlank()) "$SBS_URL/" else "$SBS_URL/$category/"
+        val url = if (page <= 1) base else "$base?page=$page"
+        val document = sbsGetDocument(url)?.second ?: return null
+        val items = document.select("article.mo-card").mapNotNull { it.toSbsSearchResponse() }.distinctBy { it.url }
+        if (items.isEmpty()) return null
+        val nextMarker = "page=${page + 1}"
+        val hasNext = document.select("a[href]").any { a ->
+            val href = a.attr("href")
+            val rel = a.attr("rel").lowercase()
+            href.contains(nextMarker) || rel == "next" || a.hasClass("next")
+        }
+        return MainPageResult(items, hasNext)
+    }
+
+    private suspend fun fetchSbsSearch(query: String): List<RawSearchItem> {
+        val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+        val document = sbsGetDocument("$SBS_URL/?q=$encoded")?.second ?: return emptyList()
+        return document.select("article.mo-card").mapNotNull { el ->
+            val response = el.toSbsSearchResponse() ?: return@mapNotNull null
+            RawSearchItem(response, sbsCardTitle(el).lowercase())
+        }.distinctBy { it.response.url }
     }
 
     private suspend fun fetchLegacyMainPage(page: Int, tab: String): MainPageResult? {
@@ -441,16 +656,34 @@ class MoviesMod : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isBlank()) return emptyList()
+        // 1) moviesmod.ceo is the real live site, so search it first.
+        val ceoDirect = runCatching { fetchCeoSearch(q) }
+            .onFailure { Log.e(TAG, "ceo search failed: ${it.message}") }
+            .getOrDefault(emptyList())
+        if (ceoDirect.isNotEmpty()) return ceoDirect.map { it.response }.distinctBy { it.url }
+        // 2) moviesmod.sbs mirror (plain HTTP, same catalogue)
+        val sbsDirect = runCatching { fetchSbsSearch(q) }.getOrDefault(emptyList())
+        if (sbsDirect.isNotEmpty()) return sbsDirect.map { it.response }.distinctBy { it.url }
+        // 3) old moviesmod.cfd mirror
         val legacyDirect = fetchSearch(q)
         if (legacyDirect.isNotEmpty()) return legacyDirect.map { it.response }.distinctBy { it.url }
-        val ceoDirect = fetchCeoSearch(q)
-        if (ceoDirect.isNotEmpty()) return ceoDirect.map { it.response }.distinctBy { it.url }
-        val legacyTokens = tokenSearch(q) { fetchSearch(it) }
-        if (legacyTokens.isNotEmpty()) return legacyTokens.distinctBy { it.url }
-        return tokenSearch(q) { fetchCeoSearch(it) }.distinctBy { it.url }
+        // 4) token-by-token fallback (matches e.g. "king 2026" -> "king")
+        val ceoTokens = tokenSearch(q) { fetchCeoSearch(it) }
+        if (ceoTokens.isNotEmpty()) return ceoTokens.distinctBy { it.url }
+        val sbsTokens = tokenSearch(q) { fetchSbsSearch(it) }
+        if (sbsTokens.isNotEmpty()) return sbsTokens.distinctBy { it.url }
+        return tokenSearch(q) { fetchSearch(it) }.distinctBy { it.url }
     }
 
     override suspend fun load(url: String): LoadResponse {
+        val host = hostOf(url)
+        if (host.contains("moviesmod.sbs")) {
+            val res = runCatching {
+                app.get(url, headers = baseHeaders(), referer = "$SBS_URL/", timeout = 40)
+            }.getOrNull() ?: throw Exception("تعذر تحميل الصفحة: $url")
+            if (res.code !in 200..299) throw Exception("تعذر تحميل الصفحة: $url")
+            return loadSbs(url, res.document)
+        }
         val ceoHost = isCeoHost(url)
         val document = if (ceoHost) {
             fetchCeoDocumentSafe(url, "$CEO_URL/")
@@ -464,6 +697,280 @@ class MoviesMod : MainAPI() {
             ".entry-content a.maxbutton[href], .entry-content a[href*='modpro.blog'], .entry-content a[href*='modrefer.in']"
         ) != null
         return if (looksLikeCeo) loadCeo(url, document) else loadLegacy(url, document)
+    }
+
+    private suspend fun loadSbs(url: String, document: Document): LoadResponse {
+        val rawTitle = document.selectFirst("h1")?.text()?.trim().orEmpty()
+        val title = cleanDisplayTitle(rawTitle).ifBlank { document.title().substringBefore(" - ").trim().ifBlank { "Unknown" } }
+        val poster = document.selectFirst("meta[property=og:image]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
+        val plot = document.selectFirst("meta[name=description]")?.attr("content")?.trim()
+        val yearRegex = Regex("""\b(19|20)\d{2}\b""")
+        val year = yearRegex.find(title)?.value?.toIntOrNull()
+
+        // Series pages list every episode as an mmdl.fun?ep=SxxEyy link.
+        val groups = java.util.TreeMap<Int, java.util.TreeMap<Int, MutableList<LinkSource>>>()
+        for (a in document.select("a[href*='mmdl.fun'][href*='ep=']")) {
+            val href = absoluteUrl(url, a.attr("href").trim())
+            val epMatch = SBS_EP_KEY_REGEX.find(href) ?: continue
+            val season = epMatch.groupValues[1].toIntOrNull() ?: 1
+            val epNum = epMatch.groupValues[2].toIntOrNull() ?: continue
+            if (epNum <= 0) continue
+            val label = if (a.hasClass("mo-dlbtn")) "Download Links" else "MMDL"
+            val source = LinkSource(url = href, label = label, button = "Fast Server", flow = "mmdl")
+            val list = groups.getOrPut(season) { java.util.TreeMap() }.getOrPut(epNum) { mutableListOf() }
+            if (list.none { urlKey(it.url) == urlKey(href) }) list.add(source)
+        }
+        if (groups.isNotEmpty()) {
+            val episodes = mutableListOf<Episode>()
+            for (seasonEntry in groups.entries) {
+                val season = seasonEntry.key
+                for (epEntry in seasonEntry.value.entries) {
+                    val epNum = epEntry.key
+                    val epName = "Episode $epNum"
+                    val data = LoadData(url, "$title · $epName", epEntry.value).toJson()
+                    episodes.add(newEpisode(data) {
+                        this.name = epName
+                        this.season = season
+                        this.episode = epNum
+                        this.posterUrl = poster
+                    })
+                }
+            }
+            if (episodes.isNotEmpty()) {
+                return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+                    this.posterUrl = poster
+                    this.plot = plot
+                    this.year = year
+                }
+            }
+        }
+
+        // Movie pages: h3 "<Title> {Hindi} 720p x264 [3.64 GB]" followed by a.mo-dlbtn -> mmdl.fun/download/...
+        val sources = mutableListOf<LinkSource>()
+        var heading = ""
+        for (el in document.select("h1, h2, h3, h4, a.mo-dlbtn[href]")) {
+            if (el.tagName().lowercase() in listOf("h1", "h2", "h3", "h4")) {
+                val clean = SPACES_REGEX.replace(el.text().trim(), " ")
+                if (clean.isNotBlank()) heading = clean
+                continue
+            }
+            val href = absoluteUrl(url, el.attr("href").trim())
+            if (!href.startsWith("http") || href.contains("?ep=", true)) continue
+            val label = ceoQualityLabel(heading).ifBlank { "Download" }
+            if (sources.none { urlKey(it.url) == urlKey(href) }) {
+                sources.add(LinkSource(url = href, label = label, button = cleanServerText(el.text()), flow = "mmdl"))
+            }
+        }
+        val data = LoadData(url, title, sources).toJson()
+        return newMovieLoadResponse(title, url, TvType.Movie, data) {
+            this.posterUrl = poster
+            this.plot = plot
+            this.year = year
+        }
+    }
+
+    // Builds a short quality label (e.g. "480p x264 [210MB] · Hindi-English") from a .ceo heading.
+    private fun ceoQualityLabel(raw: String): String {
+        var s = SPACES_REGEX.replace(raw.trim(), " ")
+        if (s.isBlank()) return ""
+        s = s.replace(Regex("""(?i)^Download\s+"""), "")
+        s = ADDED_EPISODE_REGEX.replace(s, "")
+        s = ADDED_EPISODE_PAREN_REGEX.replace(s, "")
+        s = SPACES_REGEX.replace(s, " ").trim()
+        val q = QUALITY_WORD_REGEX.find(s)
+        if (q != null && q.range.first > 0) {
+            val prefix = s.substring(0, q.range.first)
+            val tail = s.substring(q.range.first).trim()
+            val audio = BRACE_GROUP_REGEX.find(prefix)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val combined = if (audio.isNotBlank() && !tail.contains(audio, true)) "$tail · $audio" else tail
+            return combined.trim('-', '|', '/', ',', '·').trim().ifBlank { tail }
+        }
+        s = s.replace(Regex("""(?i)^(?:S\d{1,2}|Season\s*\d+(?:\s*[-–]\s*\d+)?)\s*"""), "")
+        s = s.replace("{", "").replace("}", "")
+        return SPACES_REGEX.replace(s, " ").trim().trim('-', '|', '/', ',')
+    }
+
+    // Parses the heading + maxbutton pairs of a .ceo article:
+    //   movies:   h4 "Download <title> ... 480p ..." + a.maxbutton-download-links  -> links.modpro.blog
+    //   series:   h3 "S01 / Season 1 ... 720p ..."   + a.maxbutton-episode-links/batch-zip -> episodes.modpro.blog
+    private fun extractCeoBlocks(document: Document, pageUrl: String): List<CeoBlock> {
+        val content = document.selectFirst(".entry-content") ?: document.body() ?: return emptyList()
+        val blocks = mutableListOf<CeoBlock>()
+        val seen = mutableSetOf<String>()
+        var heading = ""
+        for (el in content.select("h1, h2, h3, h4, h5, a[href]")) {
+            if (el.tagName().lowercase() in listOf("h1", "h2", "h3", "h4", "h5")) {
+                val clean = SPACES_REGEX.replace(el.text().trim(), " ")
+                if (clean.isNotBlank()) heading = clean
+                continue
+            }
+            val href = el.attr("href").trim()
+            if (href.isBlank() || href.startsWith("#")) continue
+            if (el.parents().any { it.hasClass("alert-danger") }) continue
+            val abs = absoluteUrl(pageUrl, href)
+            if (!abs.startsWith("http")) continue
+            val host = hostOf(abs)
+            if (host.contains("t.me") || host.contains("telegram") || host.contains("seedtg") ||
+                host.contains("play.google") || host.contains("win-rar")
+            ) continue
+            val classes = el.className().lowercase()
+            val button = cleanServerText(el.text())
+            if (button.contains("comment", true) || button.contains("login", true)) continue
+            val kind = when {
+                classes.contains("episode-links") -> "episode"
+                classes.contains("batch-zip") -> "batch"
+                classes.contains("download-links") -> "movie"
+                classes.contains("maxbutton") && (host.contains("modpro.blog") || host.contains("thenaukriadda")) -> {
+                    if (heading.contains("season", true) || SERIES_TITLE_REGEX.containsMatchIn(heading)) "episode" else "movie"
+                }
+                host.contains("modpro.blog") && EPS_MODPRO_HOST_REGEX.containsMatchIn(abs) -> {
+                    if (host.startsWith("episodes.")) "episode" else "movie"
+                }
+                else -> continue
+            }
+            val label = ceoQualityLabel(heading).ifBlank { button }.ifBlank { "Server" }
+            val key = "$abs|$kind|$label"
+            if (!seen.add(key)) continue
+            blocks.add(
+                CeoBlock(
+                    label = label,
+                    url = abs,
+                    kind = kind,
+                    button = button,
+                    season = SEASON_NUMBER_REGEX.find(heading)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                )
+            )
+        }
+        return blocks
+    }
+
+    // Parses an episodes.modpro.blog/archives/NNN page: hidden per-episode links live in h3 anchors
+    // ("Episode 1", "Episode 2", ...) while the top "All Episodes Batch" link is the season pack.
+    private fun parseModproEpisodes(page: FetchedPage): CeoParsedPage {
+        val doc = page.document
+        val base = page.url.ifBlank { "$CEO_URL/" }
+        var batch: CeoEpisodeAnchor? = null
+        val episodes = linkedMapOf<Int, CeoEpisodeAnchor>()
+        for (a in doc.select("a[href]")) {
+            val href = a.attr("href").trim()
+            if (href.isBlank() || href.startsWith("#")) continue
+            val abs = absoluteUrl(base, href)
+            if (!abs.startsWith("http") || !abs.contains("sid=", true)) continue
+            if (!hostOf(abs).contains("thenaukriadda")) continue
+            if (a.parents().any { it.hasClass("alert-danger") }) continue
+            val ownText = SPACES_REGEX.replace(a.text().trim(), " ")
+            val headingText = a.parents()
+                .firstOrNull { it.tagName().lowercase() in listOf("h2", "h3", "h4") }
+                ?.let { SPACES_REGEX.replace(it.text().trim(), " ") }.orEmpty()
+            val text = ownText.ifBlank { headingText }
+            val epNum = EPISODE_LABEL_REGEX.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?: EPISODE_LABEL_REGEX.find(headingText)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (epNum != null && epNum > 0) {
+                episodes.putIfAbsent(epNum, CeoEpisodeAnchor(epNum, text.ifBlank { "Episode $epNum" }, abs))
+            } else if (batch == null && (text.contains("batch", true) || text.contains("all episode", true))) {
+                batch = CeoEpisodeAnchor(0, text.ifBlank { "Batch" }, abs)
+            }
+        }
+        return CeoParsedPage(batch, episodes.values.sortedBy { it.episode })
+    }
+
+    private suspend fun buildCeoEpisodes(
+        pageUrl: String,
+        seriesTitle: String,
+        episodeBlocks: List<CeoBlock>,
+        batchBlocks: List<CeoBlock>,
+        poster: String?
+    ): List<Episode> {
+        if (episodeBlocks.isEmpty() && batchBlocks.isEmpty()) return emptyList()
+
+        // Every quality/season block points to its own episodes.modpro.blog page that lists the
+        // individual Episode N sid links. Fetch them in parallel and merge the qualities per episode.
+        val fetched = if (episodeBlocks.isEmpty()) emptyList() else coroutineScope {
+            val semaphore = Semaphore(6)
+            episodeBlocks.map { block ->
+                async {
+                    semaphore.withPermit {
+                        block to runCatching { fetchModproPage(block.url) }.getOrNull()
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val bySeason = java.util.TreeMap<Int, java.util.TreeMap<Int, MutableList<LinkSource>>>()
+        for ((block, page) in fetched) {
+            if (page == null) continue
+            val parsed = runCatching { parseModproEpisodes(page) }.getOrNull() ?: continue
+            if (parsed.episodes.isEmpty()) continue
+            val season = block.season ?: 1
+            val seasonMap = bySeason.getOrPut(season) { java.util.TreeMap() }
+            for (anchor in parsed.episodes) {
+                val source = LinkSource(
+                    url = anchor.url,
+                    label = block.label,
+                    button = anchor.label,
+                    flow = "ceo"
+                )
+                val list = seasonMap.getOrPut(anchor.episode) { mutableListOf() }
+                if (list.none { urlKey(it.url) == urlKey(anchor.url) }) list.add(source)
+            }
+        }
+
+        val episodes = mutableListOf<Episode>()
+        for (seasonEntry in bySeason.entries) {
+            val season = seasonEntry.key
+            for (epEntry in seasonEntry.value.entries) {
+                val epNum = epEntry.key
+                val unique = epEntry.value.distinctBy { urlKey(it.url) }
+                if (unique.isEmpty()) continue
+                val epName = "Episode $epNum"
+                val data = LoadData(pageUrl, "$seriesTitle · $epName", unique).toJson()
+                episodes.add(newEpisode(data) {
+                    this.name = epName
+                    this.season = season
+                    this.episode = epNum
+                    this.posterUrl = poster
+                })
+            }
+        }
+
+        // Last resort for a series whose episode pages no longer list single episodes: expose the
+        // season pack ("All Episodes Batch") as one entry per season.
+        if (episodes.isEmpty() && batchBlocks.isNotEmpty()) {
+            val batchFetched = coroutineScope {
+                val semaphore = Semaphore(5)
+                batchBlocks.map { block ->
+                    async {
+                        semaphore.withPermit {
+                            val page = runCatching { fetchModproPage(block.url) }.getOrNull()
+                            Triple(block, page, page?.let { runCatching { parseModproEpisodes(it) }.getOrNull() })
+                        }
+                    }
+                }.awaitAll()
+            }
+            val seasonSources = java.util.TreeMap<Int, MutableList<LinkSource>>()
+            for ((block, _, parsed) in batchFetched) {
+                val anchor = parsed?.batch ?: continue
+                val season = block.season ?: 1
+                val list = seasonSources.getOrPut(season) { mutableListOf() }
+                if (list.none { urlKey(it.url) == urlKey(anchor.url) }) {
+                    list.add(LinkSource(url = anchor.url, label = block.label, button = anchor.label, flow = "ceo"))
+                }
+            }
+            for (seasonEntry in seasonSources.entries) {
+                val season = seasonEntry.key
+                val sourceList = seasonEntry.value
+                if (sourceList.isEmpty()) continue
+                val epName = if (seasonSources.size > 1) "Season $season Batch" else "Batch (All Episodes)"
+                val data = LoadData(pageUrl, "$seriesTitle · $epName", sourceList.distinctBy { urlKey(it.url) }).toJson()
+                episodes.add(newEpisode(data) {
+                    this.name = epName
+                    this.season = season
+                    this.episode = 1
+                    this.posterUrl = poster
+                })
+            }
+        }
+        return episodes
     }
 
     private suspend fun loadCeo(url: String, document: Document): LoadResponse {
@@ -487,46 +994,32 @@ class MoviesMod : MainAPI() {
         val year = yearRegex.find(metaText)?.value?.toIntOrNull()
             ?: yearRegex.find(title)?.value?.toIntOrNull()
 
-        val sources = extractCeoSources(document, url)
-        val hasEpisodeButtons = document.selectFirst(
-            ".entry-content a.maxbutton-episode-links, .entry-content a.maxbutton-batch-zip"
-        ) != null
-        if (hasEpisodeButtons && sources.isNotEmpty()) {
-            val episodes = mutableListOf<Episode>()
-            val seasonCounters = mutableMapOf<Int, Int>()
-            val noSeasonCounter = intArrayOf(0)
-            sources.forEach { source ->
-                val epName = listOf(source.label, source.button)
-                    .map { SPACES_REGEX.replace(it.trim(), " ") }
-                    .filter { it.isNotBlank() }
-                    .distinctBy { it.lowercase() }
-                    .joinToString(" · ")
-                    .ifBlank { "Server" }
-                val seasonNum = Regex("""(?i)\bseason\s*(\d+)""").find(source.label)
-                    ?.groupValues?.getOrNull(1)?.toIntOrNull()
-                val episodeNum = if (seasonNum != null) {
-                    val next = (seasonCounters[seasonNum] ?: 0) + 1
-                    seasonCounters[seasonNum] = next
-                    next
-                } else {
-                    noSeasonCounter[0] += 1
-                    noSeasonCounter[0]
-                }
-                val epData = LoadData(url, epName, listOf(source)).toJson()
-                episodes.add(newEpisode(epData) {
-                    this.name = epName
-                    this.season = seasonNum
-                    this.episode = episodeNum
+        val blocks = runCatching { extractCeoBlocks(document, url) }.getOrDefault(emptyList())
+        val episodeBlocks = blocks.filter { it.kind == "episode" }
+        val batchBlocks = blocks.filter { it.kind == "batch" }
+        val movieBlocks = blocks.filter { it.kind == "movie" }
+        val hasEpisodeButtons = document.selectFirst("a.maxbutton-episode-links, a.maxbutton-batch-zip") != null
+
+        if (episodeBlocks.isNotEmpty() || batchBlocks.isNotEmpty() || hasEpisodeButtons) {
+            val seriesTitle = title.replace(
+                Regex("""(?i)\s*\(\s*season\s*[\d\s\-–&,]+\s*\)\s*$"""), ""
+            ).trim().ifBlank { title }
+            val episodes = runCatching {
+                buildCeoEpisodes(url, seriesTitle, episodeBlocks, batchBlocks, poster)
+            }.onFailure { Log.e(TAG, "ceo episodes failed for $url: ${it.message}") }.getOrDefault(emptyList())
+            if (episodes.isNotEmpty()) {
+                return newTvSeriesLoadResponse(seriesTitle, url, TvType.TvSeries, episodes) {
                     this.posterUrl = poster
-                })
-            }
-            return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
-                this.posterUrl = poster
-                this.plot = plot
-                this.tags = genres
-                this.year = year
+                    this.plot = plot
+                    this.tags = genres
+                    this.year = year
+                }
             }
         }
+
+        val sources = (movieBlocks.ifEmpty { episodeBlocks + batchBlocks }).map {
+            LinkSource(url = it.url, label = it.label, button = it.button, flow = "ceo")
+        }.ifEmpty { extractCeoSources(document, url) }
         val data = LoadData(url, title, sources).toJson()
         return newMovieLoadResponse(title, url, TvType.Movie, data) {
             this.posterUrl = poster
@@ -628,10 +1121,10 @@ class MoviesMod : MainAPI() {
             sources.map { source ->
                 async {
                     runCatching {
-                        if (isLegacyFlowSource(source)) {
-                            processSource(source, callback)
-                        } else {
-                            processCeoSource(source, loadData.title, callback, semaphore, emitted)
+                        when {
+                            source.flow == "mmdl" -> processMmdlSource(source, loadData.title, callback, semaphore, emitted)
+                            isLegacyFlowSource(source) -> processSource(source, callback)
+                            else -> processCeoSource(source, loadData.title, callback, semaphore, emitted)
                         }
                     }.onFailure {
                         Log.e(TAG, "source failed ${source.url.take(100)}: ${it.message}")
@@ -644,10 +1137,65 @@ class MoviesMod : MainAPI() {
 
     private fun isLegacyFlowSource(source: LinkSource): Boolean {
         if (source.flow == "legacy") return true
-        if (source.flow == "ceo") return false
+        if (source.flow == "ceo" || source.flow == "mmdl") return false
         val host = hostOf(source.url)
         return !(host.contains("modpro.blog") || host.contains("thenaukriadda") ||
             host.contains("driveseed") || host.contains("modrefer"))
+    }
+
+    private suspend fun processMmdlSource(
+        source: LinkSource,
+        pageTitle: String,
+        callback: (ExtractorLink) -> Unit,
+        semaphore: Semaphore,
+        emitted: MutableSet<String>
+    ): Boolean {
+        val mmdlUrl = source.url.trim()
+        if (!mmdlUrl.startsWith("http")) return false
+        val res = semaphore.withPermit {
+            runCatching { app.get(mmdlUrl, headers = baseHeaders(), referer = "$SBS_URL/", timeout = 35) }.getOrNull()
+        } ?: return false
+        if (res.code !in 200..299) return false
+        val doc = res.document
+        val h1 = doc.selectFirst("h1")?.text()?.trim().orEmpty()
+        val qh = doc.selectFirst(".qh")?.text()?.trim().orEmpty()
+        val switch = doc.selectFirst(".mo-switch .on")?.text()?.trim().orEmpty()
+        val pageText = SPACES_REGEX.replace(doc.body()?.text().orEmpty(), " ")
+        val size = extractSizeLabel(qh) ?: extractSizeLabel(h1) ?: extractSizeLabel(pageText) ?: source.label
+        val quality = qualityFromText(source.label, switch, qh, h1, pageTitle)
+        val goAnchors = doc.select("a[href*='/go/']")
+        var found = false
+        for (a in goAnchors) {
+            val goUrl = absoluteUrl(mmdlUrl, a.attr("href").trim())
+            if (!goUrl.startsWith("http")) continue
+            val loc = semaphore.withPermit {
+                runCatching {
+                    app.get(goUrl, headers = baseHeaders(), referer = mmdlUrl, allowRedirects = false, timeout = 30)
+                }.getOrNull()
+            } ?: continue
+            val target = when {
+                loc.code in 300..399 -> loc.headers["location"]?.trim()?.takeIf { it.isNotBlank() }
+                    ?.let { absoluteUrl(goUrl, it) }
+                loc.code in 200..299 -> goUrl
+                else -> null
+            } ?: continue
+            if (!emitted.add(target)) continue
+            val badge = linkBadge(target, qh.ifBlank { pageTitle })
+            val mode = "Watch"
+            val titleLabel = listOf(h1.ifBlank { pageTitle }, size).filter { it.isNotBlank() }.joinToString(" · ")
+            callback(newExtractorLink(
+                source = "MoviesMod · MMDL [$mode] [$badge]",
+                name = "$titleLabel · [$mode] · [$badge]",
+                url = target,
+                type = if (badge == "M3U8 / HLS") ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            ) {
+                this.referer = goUrl
+                this.quality = quality
+                this.headers = mapOf("User-Agent" to UA, "Referer" to goUrl)
+            })
+            found = true
+        }
+        return found
     }
 
     private fun mergeCookies(jar: MutableMap<String, String>, res: NiceResponse) {
@@ -715,15 +1263,59 @@ class MoviesMod : MainAPI() {
         return unescapeJsString(raw).trim().takeIf { it.isNotBlank() }
     }
 
-    private suspend fun fetchModproPage(url: String): NiceResponse? {
-        val direct = runCatching {
-            app.get(url, headers = baseHeaders(), referer = "$CEO_URL/", timeout = 35)
-        }.getOrNull()
-        if (direct != null && direct.code in 200..299) {
-            val doc = runCatching { direct.document }.getOrNull()
-            if (doc != null && !isCloudflareChallenge(doc)) return direct
+    private suspend fun fetchModproPage(url: String): FetchedPage? {
+        val now = System.currentTimeMillis()
+        modproCache[url]?.let { (page, savedAt) ->
+            if (now - savedAt < MODPRO_CACHE_MS) return page
         }
-        // Some modpro mirrors are blocked on certain networks; r.jina.ai returns the same HTML server-side.
+        val page = fetchModproPageNetwork(url) ?: return null
+        if (modproCache.size > 150) modproCache.clear()
+        modproCache[url] = page to now
+        return page
+    }
+
+    private suspend fun fetchWithModproClient(url: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", UA)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Referer", "$CEO_URL/")
+                .build()
+            modproClient.newCall(request).execute().use { response ->
+                if (response.code in 200..299) response.body?.string() else null
+            }
+        }.onFailure { Log.e(TAG, "modpro client failed $url: ${it.message}") }.getOrNull()
+    }
+
+    private suspend fun fetchModproPageNetwork(url: String): FetchedPage? {
+        // 1) Normal NiceHttp request (works for episodes.modpro.blog and most mirrors).
+        repeat(2) { attempt ->
+            val direct = runCatching {
+                app.get(url, headers = baseHeaders(), referer = "$CEO_URL/", timeout = 25)
+            }.getOrNull()
+            if (direct != null && direct.code in 200..299) {
+                val doc = runCatching { direct.document }.getOrNull()
+                if (doc != null && !isCloudflareChallenge(doc)) {
+                    return FetchedPage(url = direct.url.ifBlank { url }, text = direct.text)
+                }
+            }
+            if (attempt == 0) delay(400)
+        }
+        // 2) Dedicated OkHttp client with a DNS fallback for links.modpro.blog
+        //    (some ISP resolvers fail to resolve that subdomain while the zone resolves fine).
+        repeat(2) { attempt ->
+            val html = fetchWithModproClient(url)
+            if (!html.isNullOrBlank()) {
+                val doc = runCatching { Jsoup.parse(html, url) }.getOrNull()
+                if (doc != null && !isCloudflareChallenge(doc)) {
+                    return FetchedPage(url = url, text = html)
+                }
+            }
+            if (attempt == 0) delay(400)
+        }
+        // 3) r.jina.ai last resort (may be rate-limited/unavailable).
         return runCatching {
             app.get(
                 JINA_URL + url,
@@ -734,6 +1326,7 @@ class MoviesMod : MainAPI() {
                 timeout = 50
             )
         }.getOrNull()?.takeIf { it.code in 200..299 && it.text.isNotBlank() }
+            ?.let { FetchedPage(url = url, text = it.text) }
     }
 
     // NiceHttp's FormBody uses addEncoded(), so values must be form-urlencoded before being passed,
@@ -838,7 +1431,7 @@ class MoviesMod : MainAPI() {
                 if (cookieMatch != null) {
                     val name = cookieMatch.groupValues[1].trim()
                     val rawValue = unescapeJsString(cookieMatch.groupValues[2])
-                    if (name.isNotEmpty()) goCookies[name] = encodeUriComponent(rawValue)
+                    if (name.isNotEmpty()) goCookies[name] = rawValue
                 }
                 val next = runCatching {
                     app.get(
@@ -885,9 +1478,9 @@ class MoviesMod : MainAPI() {
         return null
     }
 
-    private fun collectSidLinks(res: NiceResponse, out: MutableSet<String>) {
-        val base = res.url.ifBlank { "$THENAUKRI_URL/" }
-        res.document.select("a[href]").forEach { a ->
+    private fun collectSidLinks(page: FetchedPage, out: MutableSet<String>) {
+        val base = page.url.ifBlank { "$THENAUKRI_URL/" }
+        page.document.select("a[href]").forEach { a ->
             val href = a.attr("href").trim()
             if (href.isBlank() || href.startsWith("#")) return@forEach
             val abs = absoluteUrl(base, href)
@@ -995,6 +1588,29 @@ class MoviesMod : MainAPI() {
                 if (!hostOf(href).contains("workers.dev")) return@forEach
                 emitWorkersOne(href, referer, serverLabel, null)
             }
+        }
+
+        // Direct "Cloud Download" (r2.dev) links are playable in the player: tag them as [Watch].
+        fileDoc.select("a[href]").forEach { a ->
+            val href = absoluteUrl(fileUrl, a.attr("href").trim())
+            if (!href.startsWith("http")) return@forEach
+            val host = hostOf(href)
+            if (!(host.endsWith(".r2.dev") || host.contains("r2.cloudflarestorage.com"))) return@forEach
+            if (!emitted.add(href)) return@forEach
+            val badge = linkBadge(href, fileName)
+            val serverLabel = "DriveSeed Cloud"
+            val mode = "Watch"
+            callback(newExtractorLink(
+                source = "MoviesMod · $serverLabel [$mode] [$badge]",
+                name = buildLinkName(fileName, serverLabel, sizeText, mode, badge),
+                url = href,
+                type = ExtractorLinkType.VIDEO
+            ) {
+                this.referer = fileUrl
+                this.quality = quality
+                this.headers = mapOf("User-Agent" to UA, "Referer" to fileUrl)
+            })
+            found = true
         }
 
         // Worker links exposed directly on the /file/ page (if any)
@@ -1123,17 +1739,17 @@ class MoviesMod : MainAPI() {
         } else if (isDriveTargetUrl(startUrl)) {
             directFiles.add(startUrl)
         } else {
-            val startRes = semaphore.withPermit { fetchModproPage(startUrl) } ?: return false
-            val finalUrl = startRes.url.ifBlank { startUrl }
+            val startPage = semaphore.withPermit { fetchModproPage(startUrl) } ?: return false
+            val finalUrl = startPage.url.ifBlank { startUrl }
             val finalHost = hostOf(finalUrl)
             if (finalHost.contains("thenaukriadda")) {
                 sidLinks.add(finalUrl)
             } else if (isDriveTargetUrl(finalUrl)) {
                 directFiles.add(finalUrl)
             }
-            collectSidLinks(startRes, sidLinks)
+            collectSidLinks(startPage, sidLinks)
             if (sidLinks.isEmpty() && directFiles.isEmpty()) {
-                val raw = startRes.text.replace("\\/", "/")
+                val raw = startPage.text.replace("\\/", "/")
                 Regex("""https?://[^"'\s<>]+thenaukriadda[^"'\s<>]*\?sid=[^"'\s<>&]+""")
                     .findAll(raw)
                     .forEach { m ->
