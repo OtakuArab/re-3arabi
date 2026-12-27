@@ -834,8 +834,11 @@ class Ashiq : MainAPI() {
         val cleanUrl = url.trim()
         if (cleanUrl.isBlank()) return
         val badge = linkBadge(cleanUrl)
-        val mode = "Watch"
-        val isM3u8 = badge == "M3U8 / HLS"
+        val isDownloadLink = listOfNotNull(cleanUrl, referer).any { value ->
+            value.lowercase().filter { it.isLetterOrDigit() }.contains("videodownload")
+        }
+        val mode = if (isDownloadLink) "Download" else "Watch"
+        val isM3u8 = badge == "M3U8 / HLS" && !isDownloadLink
         val finalHeaders = mutableMapOf("User-Agent" to UA)
         if (!referer.isNullOrBlank()) finalHeaders["Referer"] = referer
         finalHeaders.putAll(headers)
