@@ -629,7 +629,7 @@ class Ashiq : MainAPI() {
         val iframeHost = hostOf(iframeUrl).ifBlank { "miravd.com" }
         links.forEach { link ->
             val linkHost = hostOf(link)
-            val hostTag = if (iframeHost.contains("mwdy") || linkHost.contains("mwdy")) "mwdy" else "miravd"
+            val hostTag = if (iframeHost.contains("mwdy") || linkHost.contains("mwdy")) "mwdy" else "grzcdn"
             emit(callback, composeServer(serverLabel, hostTag), link, referer = "https://$iframeHost/")
         }
         return true
