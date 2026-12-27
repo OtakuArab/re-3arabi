@@ -44,7 +44,9 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 class MoviesMod : MainAPI() {
-    override var mainUrl = "https://moviesmod.ceo"
+    // moviesmod.cfd is the mirror that answers plain HTTP requests (no Cloudflare challenge),
+    // so it is the primary source; moviesmod.ceo stays supported as a secondary source.
+    override var mainUrl = LEGACY_URL
     override var name = "MoviesMod"
     override val hasMainPage = true
     override var lang = "en"
@@ -53,17 +55,20 @@ class MoviesMod : MainAPI() {
 
     override val mainPage = mainPageOf(
         "" to "الرئيسية",
-        "movies/" to "أفلام",
-        "movies/hollywood/" to "أفلام هوليوود",
-        "movies/latest-released/" to "أحدث الأفلام",
-        "dual-audio/" to "Dual Audio",
-        "multi-audio/" to "Multi Audio",
-        "quality/720p/" to "جودة 720p",
-        "quality/1080p/" to "جودة 1080p"
+        "category.php?s=bollywood-movies" to "بوليوود",
+        "category.php?s=hollywood-movies" to "هوليوود",
+        "category.php?s=south-dubbed-movies" to "أفلام جنوبية مدبلجة",
+        "category.php?s=web-series" to "مسلسلات ويب",
+        "browse.php?type=year&v=2026" to "أفلام 2026",
+        "browse.php?type=year&v=2025" to "أفلام 2025",
+        "category.php?s=punjabi-movies" to "أفلام بنجابية"
     )
 
     private val cloudflareKiller by lazy { CloudflareKiller() }
     private val cfInterceptor: Interceptor get() = cloudflareKiller
+
+    @Volatile
+    private var ceoRetryAfter = 0L
 
     data class LinkSource(
         val url: String = "",
@@ -81,6 +86,11 @@ class MoviesMod : MainAPI() {
     private data class RawSearchItem(
         val response: SearchResponse,
         val rawTitle: String
+    )
+
+    private data class MainPageResult(
+        val items: List<SearchResponse>,
+        val hasNext: Boolean
     )
 
     private data class GoFileItem(
@@ -104,6 +114,8 @@ class MoviesMod : MainAPI() {
         private const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val LEGACY_URL = "https://moviesmod.cfd"
+        private const val CEO_URL = "https://moviesmod.ceo"
+        private const val CEO_RETRY_COOLDOWN_MS = 10 * 60 * 1000L
         private const val THENAUKRI_URL = "https://en.thenaukriadda.in"
         private const val DRIVESEED_URL = "https://driveseed.org"
         private const val JINA_URL = "https://r.jina.ai/"
@@ -190,11 +202,21 @@ class MoviesMod : MainAPI() {
             title.contains("لحظة")
     }
 
-    private suspend fun fetchCeoDocument(url: String, referer: String? = "$mainUrl/"): Document? {
+    private suspend fun fetchCeoDocument(url: String, referer: String? = "$CEO_URL/"): Document? {
         val res = fetchResponse(url, referer = referer) ?: return null
         if (res.code !in 200..299) return null
         val document = res.document
         if (isCloudflareChallenge(document)) return null
+        return document
+    }
+
+    // Avoids stalling every request on the Cloudflare WebView when the .ceo site is unreachable.
+    private suspend fun fetchCeoDocumentSafe(url: String, referer: String? = "$CEO_URL/"): Document? {
+        if (System.currentTimeMillis() < ceoRetryAfter) return null
+        val document = fetchCeoDocument(url, referer)
+        if (document == null) {
+            ceoRetryAfter = System.currentTimeMillis() + CEO_RETRY_COOLDOWN_MS
+        }
         return document
     }
 
@@ -271,14 +293,14 @@ class MoviesMod : MainAPI() {
 
     private fun Element.toSearchResponse(): SearchResponse? {
         val rawHref = attr("href").trim().takeIf { it.isNotBlank() } ?: return null
-        val href = fixUrl(rawHref)
+        val href = absoluteUrl("$LEGACY_URL/", rawHref)
         val rawTitle = selectFirst(".mt")?.text()?.trim()?.takeIf { it.isNotBlank() }
             ?: selectFirst("img[alt]")?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
             ?: return null
         val title = cleanDisplayTitle(rawTitle)
         val poster = selectFirst("img")?.let { img ->
             img.attr("data-src").ifBlank { img.attr("src") }.trim()
-        }?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+        }?.takeIf { it.isNotBlank() }?.let { absoluteUrl("$LEGACY_URL/", it) }
 
         return newMovieSearchResponse(title, href, TvType.Movie) {
             this.posterUrl = poster
@@ -295,18 +317,22 @@ class MoviesMod : MainAPI() {
         val title = cleanDisplayTitle(rawTitle)
         val poster = selectFirst("img")?.let { img ->
             img.attr("data-src").ifBlank { img.attr("src") }.trim()
-        }?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+        }?.takeIf { it.isNotBlank() }?.let { absoluteUrl("$CEO_URL/", it) }
 
-        return newMovieSearchResponse(title, fixUrl(rawHref), TvType.Movie) {
+        return newMovieSearchResponse(title, absoluteUrl("$CEO_URL/", rawHref), TvType.Movie) {
             this.posterUrl = poster
         }
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val path = request.data.trim().trimStart('/')
-        val base = if (path.isBlank()) "$mainUrl/" else "$mainUrl/$path" + if (path.endsWith("/")) "" else "/"
-        val url = if (page <= 1) base else "${base}page/$page/"
-        val document = fetchCeoDocument(url)
+        val legacy = fetchLegacyMainPage(page, request.data)
+        if (legacy != null) {
+            return newHomePageResponse(request.name, legacy.items, legacy.hasNext)
+        }
+
+        // .ceo fallback: Cloudflare-protected, only attempted when the mirror gives nothing.
+        val ceoUrl = if (page <= 1) "$CEO_URL/" else "$CEO_URL/page/$page/"
+        val document = fetchCeoDocumentSafe(ceoUrl, "$CEO_URL/")
         if (document != null) {
             val items = document.select("article.latestPost").mapNotNull { it.toCeoSearchResponse() }.distinctBy { it.url }
             if (items.isNotEmpty()) {
@@ -319,25 +345,28 @@ class MoviesMod : MainAPI() {
                 return newHomePageResponse(request.name, items, hasNext)
             }
         }
-
-        // Legacy fallback keeps the provider usable if Cloudflare blocks the new site.
-        if (path.isBlank()) {
-            val legacyUrl = if (page <= 1) "$LEGACY_URL/" else "$LEGACY_URL/?page=$page"
-            val legacyDocument = runCatching {
-                app.get(legacyUrl, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 35).document
-            }.getOrNull()
-            if (legacyDocument != null) {
-                val items = legacyDocument.select("a.mc").mapNotNull { it.toSearchResponse() }.distinctBy { it.url }
-                val nextMarker = "page=${page + 1}"
-                val hasNext = items.isNotEmpty() && legacyDocument.select("nav.pager a, .pager a, .pagination a").any { a ->
-                    val href = a.attr("href")
-                    val text = a.text().trim().lowercase()
-                    href.contains(nextMarker) || text == "›" || text == "»" || text == "next" || text == "التالي"
-                }
-                if (items.isNotEmpty()) return newHomePageResponse(request.name, items, hasNext)
-            }
-        }
         return newHomePageResponse(request.name, emptyList(), false)
+    }
+
+    private suspend fun fetchLegacyMainPage(page: Int, tab: String): MainPageResult? {
+        val path = tab.trim().trimStart('/')
+        val url = when {
+            path.isBlank() -> if (page <= 1) "$LEGACY_URL/" else "$LEGACY_URL/?page=$page"
+            path.contains("?") -> "$LEGACY_URL/$path" + if (page <= 1) "" else "&page=$page"
+            else -> "$LEGACY_URL/$path" + if (page <= 1) "" else "?page=$page"
+        }
+        val document = runCatching {
+            app.get(url, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 35).document
+        }.onFailure { Log.e(TAG, "legacy main page failed $url (${it.message})") }.getOrNull() ?: return null
+        if (isCloudflareChallenge(document)) return null
+        val items = document.select("a.mc").mapNotNull { it.toSearchResponse() }.distinctBy { it.url }
+        if (items.isEmpty()) return null
+        val nextMarker = Regex("""[?&]page=${page + 1}(?:&|$)""")
+        val hasNext = document.select("nav.pager a, .pager a, .pagination a").any { a ->
+            val text = a.text().trim().lowercase()
+            nextMarker.containsMatchIn(a.attr("href")) || text == "›" || text == "»" || text == "next" || text == "التالي"
+        }
+        return MainPageResult(items, hasNext)
     }
 
     private suspend fun fetchSearch(query: String): List<RawSearchItem> {
@@ -350,6 +379,7 @@ class MoviesMod : MainAPI() {
                 timeout = 35
             ).document
         }.getOrNull() ?: return emptyList()
+        if (isCloudflareChallenge(document)) return emptyList()
         return document.select("a.mc").mapNotNull { el ->
             val rawHref = el.attr("href").trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val rawTitle = el.selectFirst(".mt")?.text()?.trim()?.takeIf { it.isNotBlank() }
@@ -358,8 +388,8 @@ class MoviesMod : MainAPI() {
             val title = cleanDisplayTitle(rawTitle)
             val poster = el.selectFirst("img")?.let { img ->
                 img.attr("data-src").ifBlank { img.attr("src") }.trim()
-            }?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
-            val response = newMovieSearchResponse(title, fixUrl(rawHref), TvType.Movie) {
+            }?.takeIf { it.isNotBlank() }?.let { absoluteUrl("$LEGACY_URL/", it) }
+            val response = newMovieSearchResponse(title, absoluteUrl("$LEGACY_URL/", rawHref), TvType.Movie) {
                 this.posterUrl = poster
             }
             RawSearchItem(response, rawTitle.lowercase())
@@ -368,7 +398,7 @@ class MoviesMod : MainAPI() {
 
     private suspend fun fetchCeoSearch(query: String): List<RawSearchItem> {
         val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
-        val document = fetchCeoDocument("$mainUrl/?s=$encoded") ?: return emptyList()
+        val document = fetchCeoDocumentSafe("$CEO_URL/?s=$encoded") ?: return emptyList()
         return document.select("article.latestPost").mapNotNull { el ->
             val link = el.selectFirst("h2.title a[href], h2 a[href], a.post-image[href], a[href]") ?: return@mapNotNull null
             val rawTitle = link.attr("title").trim()
@@ -411,19 +441,19 @@ class MoviesMod : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isBlank()) return emptyList()
-        val direct = fetchCeoSearch(q)
-        if (direct.isNotEmpty()) return direct.map { it.response }.distinctBy { it.url }
-        val ceoTokens = tokenSearch(q) { fetchCeoSearch(it) }
-        if (ceoTokens.isNotEmpty()) return ceoTokens.distinctBy { it.url }
         val legacyDirect = fetchSearch(q)
         if (legacyDirect.isNotEmpty()) return legacyDirect.map { it.response }.distinctBy { it.url }
-        return tokenSearch(q) { fetchSearch(it) }.distinctBy { it.url }
+        val ceoDirect = fetchCeoSearch(q)
+        if (ceoDirect.isNotEmpty()) return ceoDirect.map { it.response }.distinctBy { it.url }
+        val legacyTokens = tokenSearch(q) { fetchSearch(it) }
+        if (legacyTokens.isNotEmpty()) return legacyTokens.distinctBy { it.url }
+        return tokenSearch(q) { fetchCeoSearch(it) }.distinctBy { it.url }
     }
 
     override suspend fun load(url: String): LoadResponse {
         val ceoHost = isCeoHost(url)
         val document = if (ceoHost) {
-            fetchCeoDocument(url, "$mainUrl/")
+            fetchCeoDocumentSafe(url, "$CEO_URL/")
         } else {
             runCatching {
                 app.get(url, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 40).document
@@ -533,7 +563,7 @@ class MoviesMod : MainAPI() {
             row.select("a[href]").forEach { a ->
                 val href = a.attr("href").trim()
                 if (href.contains("filesdl", true) && href.contains("/cloud/", true)) {
-                    sources.add(LinkSource(fixUrl(href), label, flow = "legacy"))
+                    sources.add(LinkSource(absoluteUrl(url, href), label, flow = "legacy"))
                 }
             }
         }
@@ -687,7 +717,7 @@ class MoviesMod : MainAPI() {
 
     private suspend fun fetchModproPage(url: String): NiceResponse? {
         val direct = runCatching {
-            app.get(url, headers = baseHeaders(), referer = "$mainUrl/", timeout = 35)
+            app.get(url, headers = baseHeaders(), referer = "$CEO_URL/", timeout = 35)
         }.getOrNull()
         if (direct != null && direct.code in 200..299) {
             val doc = runCatching { direct.document }.getOrNull()
@@ -1173,7 +1203,7 @@ class MoviesMod : MainAPI() {
     private suspend fun processSource(source: LinkSource, callback: (ExtractorLink) -> Unit): Boolean {
         val cloudUrl = source.url
         val doc = runCatching {
-            app.get(cloudUrl, headers = baseHeaders(), referer = "$mainUrl/", timeout = 40).document
+            app.get(cloudUrl, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 40).document
         }.getOrNull() ?: return false
         val fileName = doc.selectFirst("h1.file-title")?.text()?.trim().orEmpty()
         val baseQuality = qualityFromText(source.label, fileName)

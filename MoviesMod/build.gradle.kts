@@ -1,4 +1,4 @@
-version = 5
+version = 6
 
 cloudstream {
     description = "MoviesMod - أفلام ومسلسلات هندية وبوليوود وويب سيرفرات بجودات متعددة"
@@ -12,5 +12,5 @@ cloudstream {
         "TvSeries"
     )
 
-    iconUrl = "https://moviesmod.ceo/wp-content/uploads/2024/06/favicon-3-200x200.png"
+    iconUrl = "https://moviesmod.cfd/uploads/favicon-f7134865.png"
 }
