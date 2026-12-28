@@ -262,12 +262,15 @@ class MoviesMod : MainAPI() {
     // Probes worker mirrors with a 1 KB Range request and reads only the response headers, so dead
     // or expired Cloudflare workers (which resolve via wildcard DNS but hang or return 404/HTML) are
     // never offered as playable sources (that caused black screens / ExoPlayer 2001/3003 errors).
+    // az-stream.animeflix workers take 3-8s to send headers (cold start), so the probe waits up
+    // to 11s; dead workers are still dropped and probes run in parallel so they add no serial
+    // delay beyond the slowest candidate.
     private val probeClient by lazy {
         OkHttpClient.Builder()
             .dns(dohDns)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .callTimeout(7, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(9, TimeUnit.SECONDS)
+            .callTimeout(11, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(false)
