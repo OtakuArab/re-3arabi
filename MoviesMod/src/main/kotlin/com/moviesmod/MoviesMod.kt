@@ -265,7 +265,6 @@ class MoviesMod : MainAPI() {
         private val QUALITY_REGEX = Regex("""(?<!\d)(2160|1440|1080|720|480|360|240)p""", RegexOption.IGNORE_CASE)
         private val QUALITY_WORD_REGEX =
             Regex("""(?<!\d)(?:2160p|1440p|1080p|720p|540p|480p|360p|4k|uhd)\b""", RegexOption.IGNORE_CASE)
-        private val BRACE_GROUP_REGEX = Regex("""\{([^}]+)}""")
         private val ADDED_EPISODE_PAREN_REGEX =
             Regex("""(?i)\s*\(\s*E\d+(?:\s*[-–]\s*E?\d+)?\s+Added\s*\)""")
         private val EPS_MODPRO_HOST_REGEX = Regex("""(?i)modpro\.blog""")
@@ -287,6 +286,16 @@ class MoviesMod : MainAPI() {
             """https?://[^"'\s<>\\]+?\.(?:m3u8|mp4|mkv|webm|mov|avi|zip|rar|7z)(?:\?[^"'\s<>\\]*)?""",
             RegexOption.IGNORE_CASE
         )
+    }
+
+    // Extracts the text inside the first {...} group without a regex: Android's ICU regex
+    // engine rejects the unescaped ``}`` that Java accepts, which would crash class init.
+    private fun braceGroup(text: String): String {
+        val start = text.indexOf('{')
+        if (start < 0) return ""
+        val end = text.indexOf('}', start + 1)
+        if (end <= start + 1) return ""
+        return text.substring(start + 1, end).trim()
     }
 
     private fun baseHeaders(): Map<String, String> = mapOf(
@@ -796,7 +805,7 @@ class MoviesMod : MainAPI() {
         if (q != null && q.range.first > 0) {
             val prefix = s.substring(0, q.range.first)
             val tail = s.substring(q.range.first).trim()
-            val audio = BRACE_GROUP_REGEX.find(prefix)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val audio = braceGroup(prefix)
             val combined = if (audio.isNotBlank() && !tail.contains(audio, true)) "$tail · $audio" else tail
             return combined.trim('-', '|', '/', ',', '·').trim().ifBlank { tail }
         }
