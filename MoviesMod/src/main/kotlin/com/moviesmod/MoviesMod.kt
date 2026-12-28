@@ -48,6 +48,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.net.InetAddress
 import java.net.URI
@@ -129,13 +130,41 @@ class MoviesMod : MainAPI() {
             val host = url.host.lowercase(Locale.US)
             if (isDownloadOnlyPlayerUrl(url.toString())) {
                 Log.i(TAG, "player tried download-only link on $host; refused fast")
-                throw IOException("Download-only link (ZIP/RAR/7Z/G-Drive) - use Download")
+                // FileNotFoundException (not a plain IOException) is treated as non-retriable by
+                // media3's DefaultLoadErrorHandlingPolicy (it walks the cause chain), so ExoPlayer
+                // fails over to the next link immediately instead of retrying 4 times.
+                throw FileNotFoundException("Download-only link (ZIP/RAR/7Z/G-Drive) - use Download")
             }
             if (host == "workers.dev" || host.endsWith(".workers.dev") ||
                 host == "r2.dev" || host.endsWith(".r2.dev")
             ) {
                 Log.d(TAG, "video via DoH client: $host (baseDoh=${app.baseClient.dns === dohDns})")
-                return@Interceptor videoTransportClient.newCall(request).execute()
+                val response = videoTransportClient.newCall(request).execute()
+                // A healthy DriveSeed worker answers with the video itself (video/matroska, 206).
+                // When its Google Drive quota is exceeded it answers 301 -> driveseed.org/404,
+                // an HTML page; ExoPlayer would spend seconds sniffing it and fail with
+                // UnrecognizedInputFormatException. Detect that page here and fail over at once.
+                // FileNotFoundException is non-retriable for media3's DefaultLoadErrorHandlingPolicy
+                // (plain IOException would be retried 4 times, keeping the black screen up), so the
+                // player jumps to the next mirror immediately. The host is also remembered as broken
+                // for a few minutes so reopening the links does not offer it again.
+                val finalHost = response.request.url.host.lowercase(Locale.US)
+                val contentType = response.header("Content-Type").orEmpty().lowercase(Locale.US)
+                val htmlPage = contentType.contains("text/html") ||
+                    contentType.contains("application/xhtml") ||
+                    finalHost.contains("driveseed.org")
+                if (htmlPage) {
+                    response.close()
+                    if (host.endsWith(".workers.dev")) {
+                        workerHostFailedUntil[host] = System.currentTimeMillis() + WORKER_HOST_FAIL_TTL_MS
+                    }
+                    Log.i(
+                        TAG,
+                        "mirror $host answered with HTML ($contentType via $finalHost); failing fast to next mirror, marked broken for ${WORKER_HOST_FAIL_TTL_MS / 1000}s"
+                    )
+                    throw FileNotFoundException("Mirror unavailable (error page instead of video) - switching")
+                }
+                return@Interceptor response
             }
             chain.proceed(request)
         }
@@ -301,9 +330,15 @@ class MoviesMod : MainAPI() {
         val ok: Boolean = false,
         val video: Boolean = false,
         val ranged: Boolean = false,
-        val code: Int = 0
+        val code: Int = 0,
+        // 2xx response whose body is an HTML/JSON page (error page, quota page): definite rejection,
+        // no point in sending a second GET probe (which on quota workers also takes 10s+).
+        val errorPage: Boolean = false,
+        // Definite rejection (e.g. HEAD ok but the real GET is an HTML error page): never retry it.
+        val rejected: Boolean = false
     ) {
-        val ambiguous: Boolean get() = code == 0 || code in 200..299 || code == 403 || code == 405 || code == 501
+        val ambiguous: Boolean get() = !rejected && !errorPage &&
+            (code == 0 || code in 200..299 || code == 403 || code == 405 || code == 501)
     }
 
     private data class CachedWorkers(
@@ -314,6 +349,11 @@ class MoviesMod : MainAPI() {
 
     private val workerProbeCache = ConcurrentHashMap<String, Pair<WorkerProbe, Long>>()
     private val workerListCache = ConcurrentHashMap<String, CachedWorkers>()
+    // Worker hosts that answered the player with an HTML error page (e.g. a mirror whose Google
+    // Drive quota is exceeded redirects to driveseed's 404 page, or a token expired). They are
+    // skipped for a few minutes so reopening the links does not offer the same broken mirror again
+    // (the cached worker lists would otherwise re-emit it with its cached "ok" probe).
+    private val workerHostFailedUntil = ConcurrentHashMap<String, Long>()
 
     // Probes worker mirrors and reads only the response headers, so dead or expired Cloudflare
     // workers (which resolve via wildcard DNS but hang or return 404/HTML) are never offered as
@@ -373,8 +413,49 @@ class MoviesMod : MainAPI() {
                 contentType.contains("matroska") ||
                 contentType.contains("mp4"),
             ranged = code == 206 || acceptRanges.contains("bytes"),
-            code = code
+            code = code,
+            errorPage = code in 200..299 && (contentType.contains("text/html") ||
+                contentType.contains("application/xhtml") ||
+                contentType.contains("application/json"))
         )
+    }
+
+    // Real media containers start with a known signature: Matroska/WebM (EBML), MP4/MOV (ftyp),
+    // RIFF (AVI/WAV), FLV, Ogg, MPEG-TS (0x47 sync every 188 bytes) or an HLS playlist.
+    private fun isMediaMagic(bytes: ByteArray): Boolean {
+        if (bytes.size >= 4) {
+            fun at(i: Int) = bytes[i].toInt() and 0xFF
+            if (at(0) == 0x1A && at(1) == 0x45 && at(2) == 0xDF && at(3) == 0xA3) return true
+            if (at(0) == 0x52 && at(1) == 0x49 && at(2) == 0x46 && at(3) == 0x46) return true // RIFF
+            if (at(0) == 0x46 && at(1) == 0x4C && at(2) == 0x56) return true // FLV
+            if (at(0) == 0x4F && at(1) == 0x67 && at(2) == 0x67 && at(3) == 0x53) return true // OggS
+            if (at(0) == 0x47 && bytes.size >= 189 && at(188) == 0x47) return true // MPEG-TS
+        }
+        if (bytes.size >= 8) {
+            fun at(i: Int) = bytes[i].toInt() and 0xFF
+            if (at(4) == 0x66 && at(5) == 0x74 && at(6) == 0x79 && at(7) == 0x70) return true // ....ftyp
+        }
+        val prefix = String(bytes, Charsets.US_ASCII).trimStart()
+        return prefix.startsWith("#EXTM3U")
+    }
+
+    // Confirms with a real Range GET that a worker which passed HEAD really streams a video file.
+    // Returns true (media bytes), false (definite error page/404) or null (inconclusive -> keep HEAD).
+    private fun verifyWorkerMedia(url: String, referer: String): Boolean? {
+        val host = hostOf(url)
+        return runCatching {
+            slowProbeClient.newCall(buildProbeRequest(url, referer, head = false)).execute().use { response ->
+                val evaluated = evaluateProbe(response)
+                val contentType = response.header("Content-Type").orEmpty().lowercase(Locale.US)
+                when {
+                    evaluated.ok -> runCatching { isMediaMagic(response.peekBody(64).bytes()) }.getOrNull()
+                    response.code == 404 || response.code == 410 ||
+                        contentType.contains("html") || contentType.contains("json") ||
+                        contentType.contains("text/plain") -> false
+                    else -> null
+                }
+            }
+        }.onFailure { Log.d(TAG, "worker media verify failed $host: ${it.message}") }.getOrNull()
     }
 
     private suspend fun probeWorker(url: String, referer: String): WorkerProbe = withContext(Dispatchers.IO) {
@@ -387,6 +468,17 @@ class MoviesMod : MainAPI() {
             probeClient.newCall(buildProbeRequest(url, referer, head = true)).execute().use { evaluateProbe(it) }
         }.onFailure { Log.d(TAG, "worker HEAD probe failed $host: ${it.message}") }.getOrNull()
         var probe = head ?: WorkerProbe()
+        // DriveSeed /wfile mirrors (their URLs carry "/driveseed.org/") can answer HEAD with
+        // video/matroska while a real GET is an HTML page, so a mirror that passed HEAD is verified
+        // against the actual bytes. A transport failure during verification keeps the HEAD verdict
+        // so a slow cold worker is not dropped; only a definite error page/404 invalidates it.
+        // The az-stream "DriveSeed Original" worker is deliberately excluded: its Range GET can
+        // take 15s+ on a cold start although the file streams fine (kept fast by the HEAD probe).
+        val driveSeedMirror = host.endsWith(".workers.dev") && url.contains("/driveseed.org/")
+        if (probe.ok && driveSeedMirror && verifyWorkerMedia(url, referer) == false) {
+            Log.d(TAG, "worker $host passed HEAD but GET is an error page; dropped")
+            probe = WorkerProbe(code = probe.code, rejected = true)
+        }
         if (!probe.ok && probe.ambiguous) {
             val get = runCatching {
                 slowProbeClient.newCall(buildProbeRequest(url, referer, head = false)).execute().use { evaluateProbe(it) }
@@ -521,6 +613,7 @@ class MoviesMod : MainAPI() {
         private const val ZFILE_POLL_NEXT_MS = 1_400L
         private const val WORKER_PROBE_TTL_MS = 3 * 60 * 1000L
         private const val WORKER_LIST_CACHE_TTL_MS = 4 * 60 * 1000L
+        private const val WORKER_HOST_FAIL_TTL_MS = 3 * 60 * 1000L
         private const val DRIVE_CONCURRENCY = 10
         private const val MODPRO_CACHE_MAX = 400
         private const val HOST_RESOLVE_OK_TTL_MS = 10 * 60 * 1000L
@@ -2231,6 +2324,18 @@ class MoviesMod : MainAPI() {
             if (host.endsWith(".workers.dev") && !isHostResolvable(host)) {
                 Log.d(TAG, "skip unresolved worker host $host")
                 return
+            }
+            // The player already saw this worker answer with an HTML error page (quota exceeded /
+            // expired token); do not offer it again for a few minutes even if its probe was cached.
+            if (host.endsWith(".workers.dev")) {
+                val failedUntil = workerHostFailedUntil[host]
+                if (failedUntil != null) {
+                    if (System.currentTimeMillis() < failedUntil) {
+                        Log.d(TAG, "skip recently failed worker host $host")
+                        return
+                    }
+                    workerHostFailedUntil.remove(host, failedUntil)
+                }
             }
             val badge = candidate.badgeOverride ?: linkBadge(candidate.href, fileName)
             // Cloudflare workers.dev wildcard DNS resolves even for dead workers, so an HTTP probe
