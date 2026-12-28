@@ -1,4 +1,4 @@
-version = 9
+version = 10
 
 cloudstream {
     description = "MoviesMod - أفلام ومسلسلات هندية وبوليوود وويب سيرفرات بجودات متعددة"

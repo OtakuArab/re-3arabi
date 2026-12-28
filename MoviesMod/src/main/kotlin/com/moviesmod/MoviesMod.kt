@@ -94,6 +94,15 @@ class MoviesMod : MainAPI() {
     private val cloudflareKiller by lazy { CloudflareKiller() }
     private val cfInterceptor: Interceptor get() = cloudflareKiller
 
+    // CloudStream 4.9.1 defaults video playback to CronetDataSource, which resolves hostnames
+    // with the system resolver and ignores the DoH fallback installed on app.baseClient. Returning
+    // a pass-through interceptor makes CS3IPlayer pick OkHttpDataSource (app.baseClient + DoH)
+    // instead. Extractor links must use this provider's exact name as source for the lookup in
+    // CS3IPlayer (getApiFromNameNull(link.source)?.getVideoInterceptor(link)) to find us.
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
+        return Interceptor { chain -> chain.proceed(chain.request()) }
+    }
+
     @Volatile
     private var ceoRetryAfter = 0L
 
@@ -139,6 +148,7 @@ class MoviesMod : MainAPI() {
 
     private val modproCache = ConcurrentHashMap<String, Pair<FetchedPage, Long>>()
     private val dnsFallbackHosts = ConcurrentHashMap.newKeySet<String>()
+    private val hostResolvableCache = ConcurrentHashMap<String, Boolean>()
     private val sidCache = ConcurrentHashMap<String, Pair<ResolvedDrivePage, Long>>()
 
     private data class ResolvedDrivePage(
@@ -181,6 +191,99 @@ class MoviesMod : MainAPI() {
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
+    }
+
+    // Some ISPs blackhole the whole workers.dev zone (and public DoH hostnames) in DNS while
+    // Cloudflare's shared edge IPs stay reachable. CloudStream's player (CS3IPlayer) resolves
+    // video URLs through app.baseClient, so installing this DoH-aware Dns lets ExoPlayer play
+    // worker mirrors too. Other hosts keep using the system resolver.
+    private val dohBootstrapIps = listOf("104.18.54.45", "104.18.50.34", "104.16.0.1", "104.21.0.1")
+    private val dohBootstrapDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            if (hostname.equals("cloudflare-dns.com", ignoreCase = true)) {
+                return dohBootstrapIps.mapNotNull { ip -> runCatching { InetAddress.getByName(ip) }.getOrNull() }
+            }
+            return Dns.SYSTEM.lookup(hostname)
+        }
+    }
+    private val dohClient by lazy {
+        OkHttpClient.Builder()
+            .dns(dohBootstrapDns)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+    private val dohCache = ConcurrentHashMap<String, Pair<List<InetAddress>, Long>>()
+    private val dohFailCache = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var dohDnsInstalled = false
+
+    private fun dohLookup(hostname: String): List<InetAddress> {
+        val lower = hostname.trim().lowercase().trimEnd('.')
+        if (lower.isBlank()) return emptyList()
+        val now = System.currentTimeMillis()
+        dohCache[lower]?.let { (ips, savedAt) ->
+            if (now - savedAt < DOH_CACHE_MS) return ips
+        }
+        dohFailCache[lower]?.let { savedAt ->
+            if (now - savedAt < DOH_FAIL_CACHE_MS) return emptyList()
+        }
+        val ips = runCatching {
+            val query = URLEncoder.encode(lower, "UTF-8")
+            val request = Request.Builder()
+                .url("https://cloudflare-dns.com/dns-query?name=$query&type=A")
+                .header("Accept", "application/dns-json")
+                .header("User-Agent", UA)
+                .build()
+            dohClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use emptyList<InetAddress>()
+                val json = JSONObject(response.body?.string().orEmpty())
+                val answers = json.optJSONArray("Answer") ?: return@use emptyList<InetAddress>()
+                val out = LinkedHashSet<String>()
+                for (i in 0 until answers.length()) {
+                    val item = answers.optJSONObject(i) ?: continue
+                    if (item.optInt("type", 0) != 1) continue
+                    val data = item.optString("data").trim()
+                    if (IPV4_REGEX.matches(data)) out.add(data)
+                }
+                out.mapNotNull { ip -> runCatching { InetAddress.getByName(ip) }.getOrNull() }
+            }
+        }.onFailure { Log.d(TAG, "DoH lookup failed for $lower: ${it.message}") }.getOrDefault(emptyList())
+        if (ips.isNotEmpty()) dohCache[lower] = ips to now else dohFailCache[lower] = now
+        return ips
+    }
+
+    private val dohDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val lower = hostname.lowercase()
+            // workers.dev is known to be dropped by the ISP's resolver, so skip the slow failure.
+            val useSystem = !(lower == "workers.dev" || lower.endsWith(".workers.dev"))
+            if (useSystem) {
+                val system = runCatching { Dns.SYSTEM.lookup(hostname) }.getOrNull()
+                if (!system.isNullOrEmpty()) return system
+            }
+            val resolved = dohLookup(lower)
+            if (resolved.isNotEmpty()) return resolved
+            throw UnknownHostException("Unable to resolve $hostname")
+        }
+    }
+
+    private fun installDohDns() {
+        if (dohDnsInstalled) return
+        synchronized(this) {
+            if (dohDnsInstalled) return
+            runCatching {
+                val current = app.baseClient
+                if (current.dns !== dohDns) {
+                    app.baseClient = current.newBuilder().dns(dohDns).build()
+                    Log.i(TAG, "Installed DoH fallback DNS on app.baseClient")
+                }
+                dohDnsInstalled = true
+            }.onFailure { Log.e(TAG, "Failed to install DoH DNS: ${it.message}") }
+        }
     }
 
     private data class RawSearchItem(
@@ -229,7 +332,10 @@ class MoviesMod : MainAPI() {
         private const val GOFILE_BUCKET_MS = 14_400_000L
         private const val CHAIN_CONCURRENCY = 10
         private const val SID_CACHE_MS = 10 * 60 * 1000L
+        private const val DOH_CACHE_MS = 5 * 60 * 1000L
+        private const val DOH_FAIL_CACHE_MS = 15 * 1000L
         private const val MAX_CHAIN_STEPS = 10
+        private val IPV4_REGEX = Regex("""^\d{1,3}(?:\.\d{1,3}){3}$""")
         private val ADDED_EPISODE_REGEX =
             Regex("""\s*\[\s*E\d+(?:\s*[-–]\s*E?\d+)?\s+Added\s*]""", RegexOption.IGNORE_CASE)
         private val TRAILING_AUDIO_REGEX =
@@ -1141,6 +1247,7 @@ class MoviesMod : MainAPI() {
         val loadData = runCatching { parseJson<LoadData>(data) }.getOrNull() ?: return false
         val sources = loadData.sources.distinctBy { it.url }
         if (sources.isEmpty()) return false
+        installDohDns()
         val emitted = ConcurrentHashMap.newKeySet<String>()
         val semaphore = Semaphore(CHAIN_CONCURRENCY)
         val results = coroutineScope {
@@ -1210,7 +1317,7 @@ class MoviesMod : MainAPI() {
             val mode = "Watch"
             val titleLabel = listOf(h1.ifBlank { pageTitle }, size).filter { it.isNotBlank() }.joinToString(" · ")
             callback(newExtractorLink(
-                source = "MoviesMod · MMDL [$mode] [$badge]",
+                source = "MoviesMod",
                 name = "$titleLabel · [$mode] · [$badge]",
                 url = target,
                 type = if (badge == "M3U8 / HLS") ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
@@ -1611,11 +1718,19 @@ class MoviesMod : MainAPI() {
         var found = false
 
         suspend fun emitWorkersOne(href: String, referer: String, serverLabel: String, badgeOverride: String? = null) {
+            if (!emitted.add(href)) return
+            // Some ISPs blackhole the entire workers.dev zone in DNS. app.baseClient gets a
+            // DoH fallback (installDohDns) so the player can resolve them; skip only hosts that
+            // neither system DNS nor DoH can resolve (dead/expired mirror hostnames).
+            val host = hostOf(href)
+            if (!isHostResolvable(host)) {
+                Log.d(TAG, "skip unresolved worker host $host")
+                return
+            }
             val badge = badgeOverride ?: linkBadge(href, fileName)
             val mode = "Download"
-            if (!emitted.add(href)) return
             callback(newExtractorLink(
-                source = "MoviesMod · $serverLabel [$mode] [$badge]",
+                source = "MoviesMod",
                 name = buildLinkName(fileName, serverLabel, sizeText, mode, badge),
                 url = href,
                 type = ExtractorLinkType.VIDEO
@@ -1654,7 +1769,7 @@ class MoviesMod : MainAPI() {
             val serverLabel = "DriveSeed Cloud"
             val mode = "Watch"
             callback(newExtractorLink(
-                source = "MoviesMod · $serverLabel [$mode] [$badge]",
+                source = "MoviesMod",
                 name = buildLinkName(fileName, serverLabel, sizeText, mode, badge),
                 url = href,
                 type = ExtractorLinkType.VIDEO
@@ -2077,7 +2192,7 @@ class MoviesMod : MainAPI() {
                 if (it != Qualities.Unknown.value) it else quality
             }
             callback(newExtractorLink(
-                source = "MoviesMod · $serverLabel [$mode] [$badge]",
+                source = "MoviesMod",
                 name = buildLinkName(primary, serverLabel, sizeText, mode, badge),
                 url = item.link,
                 type = if (badge == "M3U8 / HLS") ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
@@ -2194,7 +2309,7 @@ class MoviesMod : MainAPI() {
         val headers = mutableMapOf("User-Agent" to UA)
         if (!referer.isNullOrBlank()) headers["Referer"] = referer
         callback(newExtractorLink(
-            source = "MoviesMod · $serverLabel [$mode] [$badge]",
+            source = "MoviesMod",
             name = buildLinkName(primary, serverLabel, sizeLabel, mode, badge),
             url = url,
             type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
@@ -2251,6 +2366,17 @@ class MoviesMod : MainAPI() {
         return path.endsWith(".mkv") || path.endsWith(".mp4") || path.endsWith(".m3u8") ||
             path.endsWith(".webm") || path.endsWith(".mov") || path.endsWith(".avi") ||
             path.endsWith(".zip") || path.endsWith(".rar") || path.endsWith(".7z")
+    }
+
+    private suspend fun isHostResolvable(host: String): Boolean {
+        val lower = host.trim().lowercase()
+        if (lower.isBlank()) return false
+        hostResolvableCache[lower]?.let { return it }
+        val ok = withContext(Dispatchers.IO) {
+            runCatching { dohDns.lookup(lower).isNotEmpty() }.getOrDefault(false)
+        }
+        hostResolvableCache[lower] = ok
+        return ok
     }
 
     private fun hostOf(url: String): String {
