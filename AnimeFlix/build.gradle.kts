@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 cloudstream {
     description = "AnimeFlix - أفلام ومسلسلات أنمي مترجمة بجودات 720p و1080p مع سيرفرات مشاهدة وتحميل"

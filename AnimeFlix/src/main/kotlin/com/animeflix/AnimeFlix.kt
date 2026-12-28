@@ -23,19 +23,29 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.NiceResponse
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Dns
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.net.InetAddress
 import java.net.URI
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 class AnimeFlix : MainAPI() {
     override var mainUrl = BASE_URL
@@ -100,6 +110,107 @@ class AnimeFlix : MainAPI() {
     // archive url -> (save time, parsed getlink links)
     private val archiveCache = ConcurrentHashMap<String, Pair<Long, List<ArchiveLink>>>()
 
+    // CloudStream's player (CS3IPlayer) resolves video URLs through app.baseClient. Some ISPs
+    // blackhole the workers.dev zone (and public DoH hostnames) in DNS while Cloudflare's shared
+    // edge IPs stay reachable, so install a DoH fallback Dns (bootstrap via those edge IPs) on
+    // app.baseClient; otherwise the Download mirrors on workers.dev fail with UnknownHostException.
+    private val dohBootstrapIps = listOf("104.18.54.45", "104.18.50.34", "104.16.0.1", "104.21.0.1")
+    private val dohBootstrapDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            if (hostname.equals("cloudflare-dns.com", ignoreCase = true)) {
+                return dohBootstrapIps.mapNotNull { ip -> runCatching { InetAddress.getByName(ip) }.getOrNull() }
+            }
+            return Dns.SYSTEM.lookup(hostname)
+        }
+    }
+    private val dohClient by lazy {
+        OkHttpClient.Builder()
+            .dns(dohBootstrapDns)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+    private val dohCache = ConcurrentHashMap<String, Pair<List<InetAddress>, Long>>()
+    private val dohFailCache = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var dohDnsInstalled = false
+
+    private fun dohLookup(hostname: String): List<InetAddress> {
+        val lower = hostname.trim().lowercase().trimEnd('.')
+        if (lower.isBlank()) return emptyList()
+        val now = System.currentTimeMillis()
+        dohCache[lower]?.let { (ips, savedAt) ->
+            if (now - savedAt < DOH_CACHE_MS) return ips
+        }
+        dohFailCache[lower]?.let { savedAt ->
+            if (now - savedAt < DOH_FAIL_CACHE_MS) return emptyList()
+        }
+        val ips = runCatching {
+            val query = URLEncoder.encode(lower, "UTF-8")
+            val request = Request.Builder()
+                .url("https://cloudflare-dns.com/dns-query?name=$query&type=A")
+                .header("Accept", "application/dns-json")
+                .header("User-Agent", UA)
+                .build()
+            dohClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use emptyList<InetAddress>()
+                val json = JSONObject(response.body?.string().orEmpty())
+                val answers = json.optJSONArray("Answer") ?: return@use emptyList<InetAddress>()
+                val out = LinkedHashSet<String>()
+                for (i in 0 until answers.length()) {
+                    val item = answers.optJSONObject(i) ?: continue
+                    if (item.optInt("type", 0) != 1) continue
+                    val data = item.optString("data").trim()
+                    if (IPV4_REGEX.matches(data)) out.add(data)
+                }
+                out.mapNotNull { ip -> runCatching { InetAddress.getByName(ip) }.getOrNull() }
+            }
+        }.onFailure { Log.d(TAG, "DoH lookup failed for $lower: ${it.message}") }.getOrDefault(emptyList())
+        if (ips.isNotEmpty()) dohCache[lower] = ips to now else dohFailCache[lower] = now
+        return ips
+    }
+
+    private val dohDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val lower = hostname.lowercase()
+            // workers.dev is known to be dropped by the ISP's resolver, so skip the slow failure.
+            val useSystem = !(lower == "workers.dev" || lower.endsWith(".workers.dev"))
+            if (useSystem) {
+                val system = runCatching { Dns.SYSTEM.lookup(hostname) }.getOrNull()
+                if (!system.isNullOrEmpty()) return system
+            }
+            val resolved = dohLookup(lower)
+            if (resolved.isNotEmpty()) return resolved
+            throw UnknownHostException("Unable to resolve $hostname")
+        }
+    }
+
+    private fun installDohDns() {
+        if (dohDnsInstalled) return
+        synchronized(this) {
+            if (dohDnsInstalled) return
+            runCatching {
+                val current = app.baseClient
+                if (current.dns !== dohDns) {
+                    app.baseClient = current.newBuilder().dns(dohDns).build()
+                    Log.i(TAG, "Installed DoH fallback DNS on app.baseClient")
+                }
+                dohDnsInstalled = true
+            }.onFailure { Log.e(TAG, "Failed to install DoH DNS: ${it.message}") }
+        }
+    }
+
+    // CloudStream 4.9.1 defaults video playback to CronetDataSource (system resolver only).
+    // Returning a pass-through interceptor makes CS3IPlayer use OkHttpDataSource backed by
+    // app.baseClient + our DoH Dns instead. Link source must equal this provider's name for
+    // CS3IPlayer's getApiFromNameNull(link.source) lookup to find us.
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
+        return Interceptor { chain -> chain.proceed(chain.request()) }
+    }
+
     companion object {
         private const val TAG = "AnimeFlix"
         private const val BASE_URL = "https://animeflix.my"
@@ -107,7 +218,10 @@ class AnimeFlix : MainAPI() {
         private const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val CACHE_MS = 10 * 60 * 1000L
+        private const val DOH_CACHE_MS = 5 * 60 * 1000L
+        private const val DOH_FAIL_CACHE_MS = 15 * 1000L
         private const val CHAIN_CONCURRENCY = 8
+        private val IPV4_REGEX = Regex("""^\d{1,3}(?:\.\d{1,3}){3}$""")
 
         private val SPACES_REGEX = Regex("""\s+""")
         private val EPISODE_NUM_REGEX = Regex("""(?i)\b(?:episode|ep\.?|e)\s*0*(\d{1,4})\b""")
@@ -534,6 +648,7 @@ class AnimeFlix : MainAPI() {
         val loadData = runCatching { parseJson<LoadData>(data) }.getOrNull() ?: return false
         val sources = loadData.sources.distinctBy { urlKey(it.url) }
         if (sources.isEmpty()) return false
+        installDohDns()
         val emitted = ConcurrentHashMap.newKeySet<String>()
         val semaphore = Semaphore(CHAIN_CONCURRENCY)
         val results = coroutineScope {
@@ -813,7 +928,7 @@ class AnimeFlix : MainAPI() {
             if (!emitted.add(href)) continue
             val badge = linkBadge(href, fileName)
             callback(newExtractorLink(
-                source = "AnimeFlix · DriveSeed Cloud [Watch] [$badge]",
+                source = name,
                 name = buildLinkName(fileName.ifBlank { title }, size, "Watch", badge),
                 url = href,
                 type = ExtractorLinkType.VIDEO
@@ -858,7 +973,7 @@ class AnimeFlix : MainAPI() {
                     else -> fileName
                 }
                 callback(newExtractorLink(
-                    source = "AnimeFlix · $server [Download] [$badge]",
+                    source = name,
                     name = buildLinkName(nameFile, size, "Download", badge),
                     url = href,
                     type = ExtractorLinkType.VIDEO
