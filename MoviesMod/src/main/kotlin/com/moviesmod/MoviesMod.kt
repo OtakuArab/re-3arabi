@@ -156,7 +156,7 @@ class MoviesMod : MainAPI() {
 
     private val modproCache = ConcurrentHashMap<String, Pair<FetchedPage, Long>>()
     private val dnsFallbackHosts = ConcurrentHashMap.newKeySet<String>()
-    private val hostResolvableCache = ConcurrentHashMap<String, Boolean>()
+    private val hostResolvableCache = ConcurrentHashMap<String, Pair<Boolean, Long>>()
     private val sidCache = ConcurrentHashMap<String, Pair<ResolvedDrivePage, Long>>()
 
     private data class ResolvedDrivePage(
@@ -342,7 +342,10 @@ class MoviesMod : MainAPI() {
         private const val GOFILE_BUCKET_MS = 14_400_000L
         private const val CHAIN_CONCURRENCY = 16
         private const val SOURCE_TIMEOUT_MS = 25_000L
+        private const val BATCH_SOURCE_TIMEOUT_MS = 50_000L
         private const val SID_CHAIN_TIMEOUT_MS = 20_000L
+        private const val HOST_RESOLVE_OK_TTL_MS = 10 * 60 * 1000L
+        private const val HOST_RESOLVE_FAIL_TTL_MS = 60 * 1000L
         private const val SID_CACHE_MS = 10 * 60 * 1000L
         private const val DOH_CACHE_MS = 5 * 60 * 1000L
         private const val DOH_FAIL_CACHE_MS = 15 * 1000L
@@ -1128,11 +1131,13 @@ class MoviesMod : MainAPI() {
     ): List<Episode> {
         if (episodeBlocks.isEmpty() && batchBlocks.isEmpty()) return emptyList()
 
-        // Every quality/season block points to its own episodes.modpro.blog page that lists the
-        // individual Episode N sid links. Fetch them in parallel and merge the qualities per episode.
-        val fetched = if (episodeBlocks.isEmpty()) emptyList() else coroutineScope {
-            val semaphore = Semaphore(8)
-            episodeBlocks.map { block ->
+        // Every quality/season block (and every Batch/Zip block) points to its own episodes.modpro.blog
+        // page that lists the individual Episode N / All Episodes Batch sid links. Fetch them all in
+        // parallel and merge every quality/server variant per episode.
+        val allBlocks = episodeBlocks + batchBlocks
+        val fetched = coroutineScope {
+            val semaphore = Semaphore(12)
+            allBlocks.map { block ->
                 async {
                     semaphore.withPermit {
                         block to runCatching { fetchModproPage(block.url) }.getOrNull()
@@ -1145,9 +1150,20 @@ class MoviesMod : MainAPI() {
         for ((block, page) in fetched) {
             if (page == null) continue
             val parsed = runCatching { parseModproEpisodes(page) }.getOrNull() ?: continue
-            if (parsed.episodes.isEmpty()) continue
+            if (parsed.episodes.isEmpty() && parsed.batch == null) continue
             val season = block.season ?: 1
             val seasonMap = bySeason.getOrPut(season) { java.util.TreeMap() }
+            // "All Episodes Batch" is the full-season pack, so expose it as episode 0 before E01.
+            parsed.batch?.let { anchor ->
+                val batchSource = LinkSource(
+                    url = anchor.url,
+                    label = block.label,
+                    button = anchor.label,
+                    flow = "ceo"
+                )
+                val batchList = seasonMap.getOrPut(0) { mutableListOf() }
+                if (batchList.none { urlKey(it.url) == urlKey(anchor.url) }) batchList.add(batchSource)
+            }
             for (anchor in parsed.episodes) {
                 val source = LinkSource(
                     url = anchor.url,
@@ -1167,7 +1183,7 @@ class MoviesMod : MainAPI() {
                 val epNum = epEntry.key
                 val unique = epEntry.value.distinctBy { urlKey(it.url) }
                 if (unique.isEmpty()) continue
-                val epName = "Episode $epNum"
+                val epName = if (epNum == 0) "جميع الحلقات" else "Episode $epNum"
                 val data = LoadData(pageUrl, "$seriesTitle · $epName", unique).toJson()
                 episodes.add(newEpisode(data) {
                     this.name = epName
@@ -1178,43 +1194,6 @@ class MoviesMod : MainAPI() {
             }
         }
 
-        // Last resort for a series whose episode pages no longer list single episodes: expose the
-        // season pack ("All Episodes Batch") as one entry per season.
-        if (episodes.isEmpty() && batchBlocks.isNotEmpty()) {
-            val batchFetched = coroutineScope {
-                val semaphore = Semaphore(5)
-                batchBlocks.map { block ->
-                    async {
-                        semaphore.withPermit {
-                            val page = runCatching { fetchModproPage(block.url) }.getOrNull()
-                            Triple(block, page, page?.let { runCatching { parseModproEpisodes(it) }.getOrNull() })
-                        }
-                    }
-                }.awaitAll()
-            }
-            val seasonSources = java.util.TreeMap<Int, MutableList<LinkSource>>()
-            for ((block, _, parsed) in batchFetched) {
-                val anchor = parsed?.batch ?: continue
-                val season = block.season ?: 1
-                val list = seasonSources.getOrPut(season) { mutableListOf() }
-                if (list.none { urlKey(it.url) == urlKey(anchor.url) }) {
-                    list.add(LinkSource(url = anchor.url, label = block.label, button = anchor.label, flow = "ceo"))
-                }
-            }
-            for (seasonEntry in seasonSources.entries) {
-                val season = seasonEntry.key
-                val sourceList = seasonEntry.value
-                if (sourceList.isEmpty()) continue
-                val epName = if (seasonSources.size > 1) "Season $season Batch" else "Batch (All Episodes)"
-                val data = LoadData(pageUrl, "$seriesTitle · $epName", sourceList.distinctBy { urlKey(it.url) }).toJson()
-                episodes.add(newEpisode(data) {
-                    this.name = epName
-                    this.season = season
-                    this.episode = 1
-                    this.posterUrl = poster
-                })
-            }
-        }
         return episodes
     }
 
@@ -1249,7 +1228,7 @@ class MoviesMod : MainAPI() {
             val seriesTitle = title.replace(
                 Regex("""(?i)\s*\(\s*season\s*[\d\s\-–&,]+\s*\)\s*$"""), ""
             ).trim().ifBlank { title }
-            val episodes = withTimeoutOrNull(30_000) {
+            val episodes = withTimeoutOrNull(45_000) {
                 runCatching {
                     buildCeoEpisodes(url, seriesTitle, episodeBlocks, batchBlocks, poster)
                 }.onFailure { Log.e(TAG, "ceo episodes failed for $url: ${it.message}") }.getOrDefault(emptyList())
@@ -1365,15 +1344,22 @@ class MoviesMod : MainAPI() {
         installDohDns()
         val emitted = ConcurrentHashMap.newKeySet<String>()
         val semaphore = Semaphore(CHAIN_CONCURRENCY)
+        val collected = java.util.concurrent.ConcurrentLinkedQueue<ExtractorLink>()
+        val collect: (ExtractorLink) -> Unit = { collected.add(it) }
         val results = coroutineScope {
             sources.map { source ->
                 async {
+                    val timeoutMs = if (loadData.title.contains("جميع الحلقات") || source.button.contains("batch", true)) {
+                        BATCH_SOURCE_TIMEOUT_MS
+                    } else {
+                        SOURCE_TIMEOUT_MS
+                    }
                     runCatching {
-                        withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
+                        withTimeoutOrNull(timeoutMs) {
                             when {
-                                source.flow == "mmdl" -> processMmdlSource(source, loadData.title, callback, semaphore, emitted)
-                                isLegacyFlowSource(source) -> processSource(source, callback)
-                                else -> processCeoSource(source, loadData.title, callback, semaphore, emitted)
+                                source.flow == "mmdl" -> processMmdlSource(source, loadData.title, collect, semaphore, emitted)
+                                isLegacyFlowSource(source) -> processSource(source, collect)
+                                else -> processCeoSource(source, loadData.title, collect, semaphore, emitted)
                             }
                         } ?: false
                     }.onFailure {
@@ -1382,7 +1368,20 @@ class MoviesMod : MainAPI() {
                 }
             }.awaitAll()
         }
-        return results.any { it }
+        // Higher quality first; archives (zip/rar/7z) always go to the end of the list.
+        val sortedLinks = collected.toList().sortedWith(
+            compareBy<ExtractorLink> { isArchiveExtractorLink(it) }
+                .thenByDescending { it.quality }
+        )
+        sortedLinks.forEach { callback(it) }
+        return results.any { it } || sortedLinks.isNotEmpty()
+    }
+
+    private fun isArchiveExtractorLink(link: ExtractorLink): Boolean {
+        val name = link.name.uppercase(Locale.US)
+        if (name.contains("[ZIP]") || name.contains("[RAR]") || name.contains("[7Z]")) return true
+        val path = runCatching { URI(link.url).path.orEmpty() }.getOrDefault("").lowercase(Locale.US)
+        return path.endsWith(".zip") || path.endsWith(".rar") || path.endsWith(".7z")
     }
 
     private fun isLegacyFlowSource(source: LinkSource): Boolean {
@@ -2485,11 +2484,16 @@ class MoviesMod : MainAPI() {
     private suspend fun isHostResolvable(host: String): Boolean {
         val lower = host.trim().lowercase()
         if (lower.isBlank()) return false
-        hostResolvableCache[lower]?.let { return it }
+        val now = System.currentTimeMillis()
+        hostResolvableCache[lower]?.let { (ok, savedAt) ->
+            val ttl = if (ok) HOST_RESOLVE_OK_TTL_MS else HOST_RESOLVE_FAIL_TTL_MS
+            if (now - savedAt < ttl) return ok
+        }
         val ok = withContext(Dispatchers.IO) {
             runCatching { dohDns.lookup(lower).isNotEmpty() }.getOrDefault(false)
         }
-        hostResolvableCache[lower] = ok
+        if (hostResolvableCache.size > 300) hostResolvableCache.clear()
+        hostResolvableCache[lower] = ok to now
         return ok
     }
 
