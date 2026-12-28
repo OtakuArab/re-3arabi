@@ -27,12 +27,15 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.NiceResponse
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -93,6 +96,11 @@ class MoviesMod : MainAPI() {
 
     private val cloudflareKiller by lazy { CloudflareKiller() }
     private val cfInterceptor: Interceptor get() = cloudflareKiller
+    private val ceoBypassLock = Mutex()
+    private val ceoDirectSemaphore = Semaphore(4)
+
+    @Volatile
+    private var lastCeoBypassFailureAt = 0L
 
     // CloudStream 4.9.1 defaults video playback to CronetDataSource, which resolves hostnames
     // with the system resolver and ignores the DoH fallback installed on app.baseClient. Returning
@@ -186,8 +194,9 @@ class MoviesMod : MainAPI() {
     private val modproClient by lazy {
         OkHttpClient.Builder()
             .dns(modproDns)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(18, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(13, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -320,7 +329,8 @@ class MoviesMod : MainAPI() {
         private const val CEO_URL = "https://moviesmod.ceo"
         private const val SBS_URL = "https://moviesmod.sbs"
         private const val MMDL_URL = "https://mmdl.fun"
-        private const val CEO_RETRY_COOLDOWN_MS = 3 * 60 * 1000L
+        private const val CEO_RETRY_COOLDOWN_MS = 60 * 1000L
+        private const val CEO_BYPASS_BACKOFF_MS = 45 * 1000L
         private const val MODPRO_CACHE_MS = 10 * 60 * 1000L
         private const val THENAUKRI_URL = "https://en.thenaukriadda.in"
         private const val DRIVESEED_URL = "https://driveseed.org"
@@ -330,7 +340,9 @@ class MoviesMod : MainAPI() {
         private const val GOFILE_WT_SECRET = "12af056dacea0b"
         private const val GOFILE_LANG = "en-US"
         private const val GOFILE_BUCKET_MS = 14_400_000L
-        private const val CHAIN_CONCURRENCY = 10
+        private const val CHAIN_CONCURRENCY = 16
+        private const val SOURCE_TIMEOUT_MS = 20_000L
+        private const val SID_CHAIN_TIMEOUT_MS = 18_000L
         private const val SID_CACHE_MS = 10 * 60 * 1000L
         private const val DOH_CACHE_MS = 5 * 60 * 1000L
         private const val DOH_FAIL_CACHE_MS = 15 * 1000L
@@ -411,23 +423,25 @@ class MoviesMod : MainAPI() {
 
     private fun isCeoHost(url: String): Boolean = hostOf(url).contains("moviesmod.ceo")
 
-    private suspend fun fetchResponse(
-        url: String,
-        referer: String? = null,
-        headers: Map<String, String> = emptyMap(),
-        timeout: Long = 20,
-        allowRedirects: Boolean = true
-    ): NiceResponse? {
-        return runCatching {
-            app.get(
-                url = url,
-                headers = baseHeaders() + headers,
-                referer = referer,
-                timeout = timeout,
-                allowRedirects = allowRedirects,
-                interceptor = if (isCeoHost(url)) cfInterceptor else null
-            )
-        }.onFailure { Log.e(TAG, "GET failed: $url (${it.message})") }.getOrNull()
+    private data class CeoHttpResponse(
+        val code: Int,
+        val url: String,
+        val text: String
+    )
+
+    private data class CeoDocResult(
+        val document: Document? = null,
+        val failed: Boolean = false
+    )
+
+    private val ceoClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
     }
 
     private fun isCloudflareChallenge(document: Document): Boolean {
@@ -438,33 +452,134 @@ class MoviesMod : MainAPI() {
             title.contains("لحظة")
     }
 
-    private suspend fun fetchCeoDocument(url: String, referer: String? = "$CEO_URL/"): Document? {
-        for (attempt in 0..1) {
-            val res = fetchResponse(url, referer = referer) ?: return null
-            if (res.code in 200..299) {
-                val document = res.document
-                if (!isCloudflareChallenge(document)) return document
-            }
-            // The saved cf_clearance may have expired or the network changed:
-            // drop both the in-memory cookies and the WebView cookie jar so the
-            // Cloudflare challenge is solved again on the next attempt.
-            if (attempt == 0) {
-                runCatching { cloudflareKiller.savedCookies.clear() }
-                runCatching { CookieManager.getInstance().removeAllCookies(null) }
-                delay(500)
+    private fun ceoCookieHeaders(url: String): Map<String, String> {
+        val cookieMap = linkedMapOf<String, String>()
+        runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()?.let { raw ->
+            raw.split(';').forEach { part ->
+                val idx = part.indexOf('=')
+                if (idx > 0) {
+                    val name = part.substring(0, idx).trim()
+                    val value = part.substring(idx + 1).trim()
+                    if (name.isNotEmpty() && value.isNotEmpty()) cookieMap[name] = value
+                }
             }
         }
-        return null
+        runCatching { cloudflareKiller.savedCookies[hostOf(url)] }.getOrNull()?.let { saved ->
+            cookieMap.putAll(saved)
+        }
+        if (cookieMap.isEmpty()) return emptyMap()
+        val headers = linkedMapOf<String, String>()
+        // cf_clearance is bound to the WebView user agent that solved the challenge.
+        runCatching { cloudflareKiller.getCookieHeaders(url) }.getOrNull()?.forEach { (name, value) ->
+            if (name.equals("user-agent", ignoreCase = true) && value.isNotBlank()) {
+                headers["User-Agent"] = value
+            }
+        }
+        headers["Cookie"] = cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        return headers
+    }
+
+    private fun clearCeoCookies() {
+        runCatching { cloudflareKiller.savedCookies.clear() }
+        runCatching { CookieManager.getInstance().removeAllCookies(null) }
+    }
+
+    // Plain OkHttp client for moviesmod.ceo. It uses its own dispatcher so it never competes
+    // with CloudflareKiller's internal call on app.baseClient (the old interceptor per-request
+    // setup deadlocked when the 24 main page tabs hit Cloudflare at the same time).
+    private suspend fun ceoDirectGet(url: String, referer: String?): CeoHttpResponse? = withContext(Dispatchers.IO) {
+        ceoDirectSemaphore.withPermit {
+            runCatching {
+                val builder = Request.Builder()
+                    .url(url)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                val merged = baseHeaders() + ceoCookieHeaders(url)
+                for ((name, value) in merged) builder.header(name, value)
+                if (!referer.isNullOrBlank()) builder.header("Referer", referer)
+                ceoClient.newCall(builder.build()).execute().use { response ->
+                    CeoHttpResponse(
+                        code = response.code,
+                        url = response.request.url.toString(),
+                        text = response.body?.string().orEmpty()
+                    )
+                }
+            }.onFailure { Log.e(TAG, "ceo GET failed: $url (${it.message})") }.getOrNull()
+        }
+    }
+
+    private fun ceoDocOrNull(res: CeoHttpResponse?): Document? {
+        if (res == null || res.code !in 200..299) return null
+        val document = runCatching { Jsoup.parse(res.text, res.url) }.getOrNull() ?: return null
+        return if (isCloudflareChallenge(document)) null else document
+    }
+
+    private fun looksLikeCloudflareChallenge(res: CeoHttpResponse): Boolean {
+        if (res.code == 403 || res.code == 503) return true
+        val sample = res.text.take(30_000).lowercase()
+        return sample.contains("just a moment") ||
+            sample.contains("cf-chl") ||
+            sample.contains("challenge-platform") ||
+            sample.contains("checking your browser")
+    }
+
+    private suspend fun fetchCeoViaWebView(url: String, referer: String?): Document? {
+        val lockResult = ceoBypassLock.withLock {
+            // A concurrent request may have solved/failed while this one was waiting.
+            val warmed = ceoDocOrNull(ceoDirectGet(url, referer))
+            if (warmed != null) return@withLock CeoDocResult(warmed)
+            if (System.currentTimeMillis() - lastCeoBypassFailureAt < CEO_BYPASS_BACKOFF_MS) {
+                return@withLock CeoDocResult(failed = true)
+            }
+            Log.i(TAG, "ceo: solving Cloudflare challenge for $url")
+            val bypassed = runCatching {
+                app.get(
+                    url = url,
+                    headers = baseHeaders(),
+                    referer = referer,
+                    timeout = 60,
+                    interceptor = cfInterceptor
+                )
+            }.onFailure { Log.e(TAG, "ceo bypass failed: $url (${it.message})") }.getOrNull()
+            if (bypassed != null && bypassed.code in 200..299) {
+                val doc = runCatching { Jsoup.parse(bypassed.text, bypassed.url.ifBlank { url }) }.getOrNull()
+                if (doc != null && !isCloudflareChallenge(doc)) {
+                    lastCeoBypassFailureAt = 0L
+                    Log.i(TAG, "ceo: Cloudflare bypass succeeded for $url")
+                    return@withLock CeoDocResult(doc)
+                }
+            }
+            lastCeoBypassFailureAt = System.currentTimeMillis()
+            CeoDocResult(failed = true)
+        }
+        return lockResult.document
+    }
+
+    private suspend fun fetchCeoDocument(url: String, referer: String? = "$CEO_URL/"): CeoDocResult {
+        val first = ceoDirectGet(url, referer)
+        if (first == null) return CeoDocResult(failed = true)
+        if (first.code == 404) return CeoDocResult()
+        ceoDocOrNull(first)?.let { return CeoDocResult(it) }
+        if (!looksLikeCloudflareChallenge(first)) return CeoDocResult(failed = true)
+        // The saved cf_clearance may have expired: drop it and retry the plain request once.
+        if (ceoCookieHeaders(url).isNotEmpty()) {
+            clearCeoCookies()
+            val retry = ceoDirectGet(url, referer)
+            if (retry != null && retry.code == 404) return CeoDocResult()
+            ceoDocOrNull(retry)?.let { return CeoDocResult(it) }
+        }
+        // Last resort: WebView bypass (single-flight; all other requests reuse its cookies).
+        val bypassed = fetchCeoViaWebView(url, referer)
+        return CeoDocResult(bypassed, failed = bypassed == null)
     }
 
     // Avoids stalling every request on the Cloudflare WebView when the .ceo site is unreachable.
     private suspend fun fetchCeoDocumentSafe(url: String, referer: String? = "$CEO_URL/"): Document? {
         if (System.currentTimeMillis() < ceoRetryAfter) return null
-        val document = fetchCeoDocument(url, referer)
-        if (document == null) {
-            ceoRetryAfter = System.currentTimeMillis() + CEO_RETRY_COOLDOWN_MS
-        }
-        return document
+        val result = fetchCeoDocument(url, referer)
+        if (result.document != null) return result.document
+        if (result.failed) ceoRetryAfter = System.currentTimeMillis() + CEO_RETRY_COOLDOWN_MS
+        return null
     }
 
     private fun isVideoDownloaderLink(vararg texts: String): Boolean {
@@ -1254,11 +1369,13 @@ class MoviesMod : MainAPI() {
             sources.map { source ->
                 async {
                     runCatching {
-                        when {
-                            source.flow == "mmdl" -> processMmdlSource(source, loadData.title, callback, semaphore, emitted)
-                            isLegacyFlowSource(source) -> processSource(source, callback)
-                            else -> processCeoSource(source, loadData.title, callback, semaphore, emitted)
-                        }
+                        withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
+                            when {
+                                source.flow == "mmdl" -> processMmdlSource(source, loadData.title, callback, semaphore, emitted)
+                                isLegacyFlowSource(source) -> processSource(source, callback)
+                                else -> processCeoSource(source, loadData.title, callback, semaphore, emitted)
+                            }
+                        } ?: false
                     }.onFailure {
                         Log.e(TAG, "source failed ${source.url.take(100)}: ${it.message}")
                     }.getOrDefault(false)
@@ -1286,7 +1403,7 @@ class MoviesMod : MainAPI() {
         val mmdlUrl = source.url.trim()
         if (!mmdlUrl.startsWith("http")) return false
         val res = semaphore.withPermit {
-            runCatching { app.get(mmdlUrl, headers = baseHeaders(), referer = "$SBS_URL/", timeout = 15) }.getOrNull()
+            runCatching { app.get(mmdlUrl, headers = baseHeaders(), referer = "$SBS_URL/", timeout = 10) }.getOrNull()
         } ?: return false
         if (res.code !in 200..299) return false
         val doc = res.document
@@ -1303,7 +1420,7 @@ class MoviesMod : MainAPI() {
             if (!goUrl.startsWith("http")) continue
             val loc = semaphore.withPermit {
                 runCatching {
-                    app.get(goUrl, headers = baseHeaders(), referer = mmdlUrl, allowRedirects = false, timeout = 15)
+                    app.get(goUrl, headers = baseHeaders(), referer = mmdlUrl, allowRedirects = false, timeout = 8)
                 }.getOrNull()
             } ?: continue
             val target = when {
@@ -1318,7 +1435,7 @@ class MoviesMod : MainAPI() {
             val titleLabel = listOf(h1.ifBlank { pageTitle }, size).filter { it.isNotBlank() }.joinToString(" · ")
             callback(newExtractorLink(
                 source = "MoviesMod",
-                name = "$titleLabel · [$mode] · [$badge]",
+                name = "$titleLabel · [$mode] · [$badge] · ${sourceTag(false)}",
                 url = target,
                 type = if (badge == "M3U8 / HLS") ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             ) {
@@ -1449,29 +1566,26 @@ class MoviesMod : MainAPI() {
                 return FetchedPage(url = url, text = clientHtml)
             }
         }
-        // 3) r.jina.ai last resort (covers origin 429 rate-limits; may itself be rate-limited).
-        repeat(2) { attempt ->
-            val text = runCatching {
-                withTimeoutOrNull(20_000) {
-                    app.get(
-                        JINA_URL + url,
-                        headers = baseHeaders() + mapOf(
-                            "X-Return-Format" to "html",
-                            "Accept" to "text/html"
-                        ),
-                        timeout = 18
-                    )
-                }
-            }.getOrNull()?.takeIf { it.code in 200..299 && it.text.isNotBlank() }?.text
-            if (!text.isNullOrBlank() &&
-                (text.contains("sid=", true) || text.contains("thenaukriadda", true) || text.contains("entry-content", true))
-            ) {
-                val doc = runCatching { Jsoup.parse(text, url) }.getOrNull()
-                if (doc != null && !isCloudflareChallenge(doc)) {
-                    return FetchedPage(url = url, text = text)
-                }
+        // 3) r.jina.ai last resort (one bounded attempt; retrying doubled the latency).
+        val jinaText = runCatching {
+            withTimeoutOrNull(15_000) {
+                app.get(
+                    JINA_URL + url,
+                    headers = baseHeaders() + mapOf(
+                        "X-Return-Format" to "html",
+                        "Accept" to "text/html"
+                    ),
+                    timeout = 12
+                )
             }
-            if (attempt == 0) delay(700)
+        }.getOrNull()?.takeIf { it.code in 200..299 && it.text.isNotBlank() }?.text
+        if (!jinaText.isNullOrBlank() &&
+            (jinaText.contains("sid=", true) || jinaText.contains("thenaukriadda", true) || jinaText.contains("entry-content", true))
+        ) {
+            val doc = runCatching { Jsoup.parse(jinaText, url) }.getOrNull()
+            if (doc != null && !isCloudflareChallenge(doc)) {
+                return FetchedPage(url = url, text = jinaText)
+            }
         }
         return null
     }
@@ -1501,7 +1615,7 @@ class MoviesMod : MainAPI() {
                 data = encodeFormData(data),
                 headers = headers,
                 cookies = jar,
-                timeout = 15
+                timeout = 8
             )
         }.onFailure { Log.e(TAG, "thenaukriadda POST failed $url: ${it.message}") }.getOrNull() ?: return null
         if (res.code !in 200..299) {
@@ -1516,7 +1630,7 @@ class MoviesMod : MainAPI() {
         val seen = mutableSetOf<String>()
 
         var currentRes = runCatching {
-            app.get(sidUrl, headers = baseHeaders(), timeout = 15)
+            app.get(sidUrl, headers = baseHeaders(), timeout = 8)
         }.getOrNull() ?: return null
         if (currentRes.code !in 200..299) return null
         mergeCookies(jar, currentRes)
@@ -1586,7 +1700,7 @@ class MoviesMod : MainAPI() {
                         headers = baseHeaders(),
                         referer = "$THENAUKRI_URL/",
                         cookies = goCookies.toMap(),
-                        timeout = 15
+                        timeout = 8
                     )
                 }.getOrNull() ?: return null
                 if (next.code !in 200..399) return null
@@ -1609,7 +1723,7 @@ class MoviesMod : MainAPI() {
                         headers = baseHeaders(),
                         referer = pageUrl,
                         cookies = jar.toMap(),
-                        timeout = 15
+                        timeout = 8
                     )
                 }.getOrNull() ?: return null
                 if (next.code !in 200..399) return null
@@ -1632,7 +1746,7 @@ class MoviesMod : MainAPI() {
         sidCache[sidUrl]?.let { (hit, savedAt) ->
             if (now - savedAt < SID_CACHE_MS) return hit
         }
-        val (url, res) = resolveSidChain(sidUrl) ?: return null
+        val (url, res) = withTimeoutOrNull(SID_CHAIN_TIMEOUT_MS) { resolveSidChain(sidUrl) } ?: return null
         val resolved = ResolvedDrivePage(url = url, page = FetchedPage(url = url, text = res.text))
         if (sidCache.size > 200) sidCache.clear()
         sidCache[sidUrl] = resolved to now
@@ -1692,13 +1806,13 @@ class MoviesMod : MainAPI() {
             if (listFiles.isEmpty()) return false
             val listTitle = fileDoc.selectFirst("h3, h1, h2")?.text()?.trim().orEmpty()
                 .ifBlank { pageTitle }.ifBlank { source.label }
-            val listSemaphore = Semaphore(4)
+            val listSemaphore = Semaphore(8)
             val results = coroutineScope {
                 listFiles.map { listFileUrl ->
                     async {
                         listSemaphore.withPermit {
                             val res = runCatching {
-                                app.get(listFileUrl, headers = baseHeaders(), referer = fileUrl, timeout = 15)
+                                app.get(listFileUrl, headers = baseHeaders(), referer = fileUrl, timeout = 9)
                             }.getOrNull()
                             if (res == null || res.code !in 200..299) return@withPermit false
                             runCatching {
@@ -1715,6 +1829,7 @@ class MoviesMod : MainAPI() {
         val fileName = info.name.ifBlank { pageTitle }.ifBlank { source.label }.ifBlank { "Video" }
         val sizeText = extractSizeLabel(info.size) ?: info.size
         val quality = qualityFromText(source.label, fileName, fileDoc.title())
+        val official = source.flow == "ceo"
         var found = false
 
         suspend fun emitWorkersOne(href: String, referer: String, serverLabel: String, badgeOverride: String? = null) {
@@ -1731,7 +1846,7 @@ class MoviesMod : MainAPI() {
             val mode = "Download"
             callback(newExtractorLink(
                 source = "MoviesMod",
-                name = buildLinkName(fileName, serverLabel, sizeText, mode, badge),
+                name = buildLinkName(fileName, serverLabel, sizeText, mode, badge, official),
                 url = href,
                 type = ExtractorLinkType.VIDEO
             ) {
@@ -1770,7 +1885,7 @@ class MoviesMod : MainAPI() {
             val mode = "Watch"
             callback(newExtractorLink(
                 source = "MoviesMod",
-                name = buildLinkName(fileName, serverLabel, sizeText, mode, badge),
+                name = buildLinkName(fileName, serverLabel, sizeText, mode, badge, official),
                 url = href,
                 type = ExtractorLinkType.VIDEO
             ) {
@@ -1812,7 +1927,7 @@ class MoviesMod : MainAPI() {
             val wfileJobs = wfileEntries.map { (wUrl, label) ->
                 async {
                     val subRes = runCatching {
-                        app.get(wUrl, headers = baseHeaders(), referer = fileUrl, timeout = 15)
+                        app.get(wUrl, headers = baseHeaders(), referer = fileUrl, timeout = 9)
                     }.getOrNull() ?: return@async
                     if (subRes.code !in 200..299) return@async
                     var subDoc = subRes.document
@@ -1829,7 +1944,7 @@ class MoviesMod : MainAPI() {
                                     headers = baseHeaders(),
                                     referer = subFinalUrl,
                                     cookies = subRes.cookies,
-                                    timeout = 15
+                                    timeout = 9
                                 )
                             }.getOrNull()
                             if (refreshed != null && refreshed.code in 200..299) {
@@ -1847,7 +1962,7 @@ class MoviesMod : MainAPI() {
                                                 headers = baseHeaders(),
                                                 referer = refreshed.url.ifBlank { action },
                                                 cookies = refreshed.cookies,
-                                                timeout = 15
+                                                timeout = 9
                                             )
                                         }.getOrNull()
                                         if (next != null && next.code in 200..299) {
@@ -1866,7 +1981,7 @@ class MoviesMod : MainAPI() {
             val zfileJobs = zfileUrls.map { zUrl ->
                 async {
                     val subRes = runCatching {
-                        app.get(zUrl, headers = baseHeaders(), referer = fileUrl, timeout = 15)
+                        app.get(zUrl, headers = baseHeaders(), referer = fileUrl, timeout = 9)
                     }.getOrNull() ?: return@async
                     if (subRes.code !in 200..299) return@async
                     val subDoc = subRes.document
@@ -1936,50 +2051,40 @@ class MoviesMod : MainAPI() {
         }
         if (sidLinks.isEmpty() && directFiles.isEmpty()) return false
 
-        val resolved = coroutineScope {
-            sidLinks.map { sid ->
-                async {
-                    semaphore.withPermit {
-                        runCatching { resolveSidPage(sid) }
-                            .onFailure { Log.e(TAG, "sid chain failed $sid: ${it.message}") }
-                            .getOrNull()
-                    }
-                }
-            }.awaitAll().filterNotNull()
-        }
-
-        // A /list/ batch page already contains every /file/<id> it covers; skip those singles to avoid duplicates.
-        val listFileKeys = mutableSetOf<String>()
-        resolved.forEach { target ->
-            val url = target.url
-            val p = runCatching { URI(url).path.orEmpty() }.getOrDefault("")
-            if (p.startsWith("/list/")) {
-                target.page.document.select("a[href]").forEach { a ->
-                    val abs = absoluteUrl(url, a.attr("href").trim())
-                    if (!isDriveTargetUrl(abs)) return@forEach
-                    val ap = runCatching { URI(abs).path.orEmpty() }.getOrDefault("")
-                    if (ap.startsWith("/file/")) listFileKeys.add(urlKey(abs))
-                }
-            }
-        }
-        val targets = resolved.filterNot { urlKey(it.url) in listFileKeys }
-        val directTargets = directFiles.filterNot { urlKey(it) in listFileKeys }
-
+        // Resolve and collect each sid chain independently so a slow chain never delays the others.
+        val listFileKeys = ConcurrentHashMap.newKeySet<String>()
         val collectResults = coroutineScope {
-            val fromResolved = targets.map { target ->
-                async {
+            val jobs = mutableListOf<Deferred<Boolean>>()
+            for (sid in sidLinks) {
+                jobs += async {
                     semaphore.withPermit {
+                        val target = runCatching { resolveSidPage(sid) }
+                            .onFailure { Log.e(TAG, "sid chain failed $sid: ${it.message}") }
+                            .getOrNull() ?: return@withPermit false
+                        val path = runCatching { URI(target.url).path.orEmpty() }.getOrDefault("")
+                        if (path.startsWith("/list/")) {
+                            // A /list/ batch page already contains every /file/<id> it covers.
+                            target.page.document.select("a[href]").forEach { a ->
+                                val abs = absoluteUrl(target.url, a.attr("href").trim())
+                                if (!isDriveTargetUrl(abs)) return@forEach
+                                val ap = runCatching { URI(abs).path.orEmpty() }.getOrDefault("")
+                                if (ap.startsWith("/file/")) listFileKeys.add(urlKey(abs))
+                            }
+                        } else if (path.startsWith("/file/") && urlKey(target.url) in listFileKeys) {
+                            return@withPermit false
+                        }
                         runCatching {
                             collectDriveLinks(target.url, target.page.document, source, pageTitle, callback, emitted)
                         }.onFailure { Log.e(TAG, "driveseed collect failed ${target.url}: ${it.message}") }.getOrDefault(false)
                     }
                 }
             }
-            val fromDirect = directTargets.map { fileUrl ->
-                async {
+            for (fileUrl in directFiles) {
+                jobs += async {
                     semaphore.withPermit {
+                        if (urlKey(fileUrl) in listFileKeys) return@withPermit false
                         val res = runCatching {
-                            app.get(fileUrl, headers = baseHeaders(), referer = "$DRIVESEED_URL/", timeout = 15)
+                            app.get(fileUrl, headers = baseHeaders(), referer = "$DRIVESEED_URL/", timeout = 10)
                         }.getOrNull()
                         if (res == null || res.code !in 200..299) return@withPermit false
                         runCatching {
@@ -1988,13 +2093,14 @@ class MoviesMod : MainAPI() {
                     }
                 }
             }
-            (fromResolved + fromDirect).awaitAll()
+            jobs.awaitAll()
         }
         return collectResults.any { it }
     }
 
     private suspend fun processSource(source: LinkSource, callback: (ExtractorLink) -> Unit): Boolean {
         val cloudUrl = source.url
+        val official = source.flow == "ceo"
         val doc = runCatching {
             app.get(cloudUrl, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 20).document
         }.getOrNull() ?: return false
@@ -2013,7 +2119,7 @@ class MoviesMod : MainAPI() {
             val href = absoluteUrl(cloudUrl, btn.attr("href"))
             if (!href.startsWith("http")) continue
             val emitted = runCatching {
-                resolveButton(cloudUrl, href, serverLabel, rowLabel, fileName, baseQuality, sizeText, callback)
+                resolveButton(cloudUrl, href, serverLabel, rowLabel, fileName, baseQuality, sizeText, callback, official)
             }.getOrElse { false }
             if (emitted) found = true
         }
@@ -2043,14 +2149,15 @@ class MoviesMod : MainAPI() {
         fileName: String,
         quality: Int,
         sizeLabel: String,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        official: Boolean = false
     ): Boolean {
         if (serverLabel == "GoFile") {
             val goFileUrl = runCatching {
                 app.get(href, headers = baseHeaders(), referer = cloudUrl, timeout = 15).url
             }.getOrNull()
             if (goFileUrl.isNullOrBlank()) return false
-            return extractGoFile(goFileUrl, serverLabel, fileName, quality, sizeLabel, callback)
+            return extractGoFile(goFileUrl, serverLabel, fileName, quality, sizeLabel, callback, official)
         }
 
         val res = runCatching {
@@ -2059,7 +2166,7 @@ class MoviesMod : MainAPI() {
         val linkLabel = displayLabel(rowLabel, fileName)
         if (res.code !in 300..399) {
             return if (res.code in 200..299) {
-                resolveGenericPage(href, cloudUrl, serverLabel, linkLabel, quality, callback, 0, fileName, sizeLabel)
+                resolveGenericPage(href, cloudUrl, serverLabel, linkLabel, quality, callback, 0, fileName, sizeLabel, official)
             } else false
         }
         val loc = res.headers["location"]?.trim()?.takeIf { it.isNotBlank() } ?: return false
@@ -2074,20 +2181,20 @@ class MoviesMod : MainAPI() {
                 val info = fetchPixeldrainInfo(id)
                 val finalName = fileName.ifBlank { info?.first.orEmpty() }
                 val finalSize = info?.second?.takeIf { it.isNotBlank() } ?: sizeLabel
-                emitLink(callback, serverLabel, linkLabel, link, quality, PIXELDRAIN_REFERER, finalName, finalSize)
+                emitLink(callback, serverLabel, linkLabel, link, quality, PIXELDRAIN_REFERER, finalName, finalSize, official)
                 true
             }
 
-            host.contains("gofile") -> extractGoFile(target, serverLabel, fileName, quality, sizeLabel, callback)
+            host.contains("gofile") -> extractGoFile(target, serverLabel, fileName, quality, sizeLabel, callback, official)
             host.contains("t.me") || host.contains("telegram") -> false
             isDirectMedia(target, host) -> {
                 val finalName = fileName.ifBlank { linkLabel }
                 val finalSize = sizeLabel.ifBlank { probeSize(target, FILESDL_REFERER) }
-                emitLink(callback, serverLabel, linkLabel, target, quality, FILESDL_REFERER, finalName, finalSize)
+                emitLink(callback, serverLabel, linkLabel, target, quality, FILESDL_REFERER, finalName, finalSize, official)
                 true
             }
 
-            else -> resolveGenericPage(target, cloudUrl, serverLabel, linkLabel, quality, callback, 0, fileName, sizeLabel)
+            else -> resolveGenericPage(target, cloudUrl, serverLabel, linkLabel, quality, callback, 0, fileName, sizeLabel, official)
         }
     }
 
@@ -2130,7 +2237,8 @@ class MoviesMod : MainAPI() {
         fileName: String,
         quality: Int,
         sizeLabel: String,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        official: Boolean = false
     ): Boolean {
         val contentId = goFileUrl.substringBefore("?").trimEnd('/').substringAfterLast('/')
         if (contentId.isBlank()) return false
@@ -2193,7 +2301,7 @@ class MoviesMod : MainAPI() {
             }
             callback(newExtractorLink(
                 source = "MoviesMod",
-                name = buildLinkName(primary, serverLabel, sizeText, mode, badge),
+                name = buildLinkName(primary, serverLabel, sizeText, mode, badge, official),
                 url = item.link,
                 type = if (badge == "M3U8 / HLS") ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             ) {
@@ -2232,7 +2340,8 @@ class MoviesMod : MainAPI() {
         callback: (ExtractorLink) -> Unit,
         depth: Int = 0,
         fileName: String = "",
-        sizeLabel: String = ""
+        sizeLabel: String = "",
+        official: Boolean = false
     ): Boolean {
         if (depth > 2) return false
         val res = runCatching {
@@ -2246,7 +2355,7 @@ class MoviesMod : MainAPI() {
                     probeSize(finalUrl, referer)
                 } else ""
             }
-            emitLink(callback, serverLabel, label, finalUrl, quality, referer, fileName, finalSize)
+            emitLink(callback, serverLabel, label, finalUrl, quality, referer, fileName, finalSize, official)
             return true
         }
         val html = res.text
@@ -2254,7 +2363,7 @@ class MoviesMod : MainAPI() {
         val links = MEDIA_URL_REGEX.findAll(plain).map { it.value }.distinct().toList()
         if (links.isNotEmpty()) {
             links.take(8).forEach { link ->
-                emitLink(callback, serverLabel, label, link, quality, finalUrl, fileName, sizeLabel)
+                emitLink(callback, serverLabel, label, link, quality, finalUrl, fileName, sizeLabel, official)
             }
             return true
         }
@@ -2281,7 +2390,7 @@ class MoviesMod : MainAPI() {
         var any = false
         next.take(4).forEach { nextUrl ->
             if (nextUrl != finalUrl && resolveGenericPage(
-                    nextUrl, finalUrl, serverLabel, label, quality, callback, depth + 1, fileName, sizeLabel
+                    nextUrl, finalUrl, serverLabel, label, quality, callback, depth + 1, fileName, sizeLabel, official
                 )
             ) {
                 any = true
@@ -2298,7 +2407,8 @@ class MoviesMod : MainAPI() {
         quality: Int,
         referer: String?,
         fileName: String = "",
-        sizeLabel: String = ""
+        sizeLabel: String = "",
+        official: Boolean = false
     ) {
         val isDownloader = isVideoDownloaderLink(url, referer.orEmpty(), fileName, label)
         val rawBadge = linkBadge(url, fileName)
@@ -2310,7 +2420,7 @@ class MoviesMod : MainAPI() {
         if (!referer.isNullOrBlank()) headers["Referer"] = referer
         callback(newExtractorLink(
             source = "MoviesMod",
-            name = buildLinkName(primary, serverLabel, sizeLabel, mode, badge),
+            name = buildLinkName(primary, serverLabel, sizeLabel, mode, badge, official),
             url = url,
             type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
         ) {
@@ -2320,12 +2430,15 @@ class MoviesMod : MainAPI() {
         })
     }
 
+    private fun sourceTag(official: Boolean): String = if (official) "[رسمي]" else "[غير رسمي]"
+
     private fun buildLinkName(
         fileLabel: String,
         serverLabel: String,
         sizeText: String,
         mode: String,
-        badge: String
+        badge: String,
+        official: Boolean = false
     ): String {
         val parts = mutableListOf<String>()
         val cleanFile = SPACES_REGEX.replace(fileLabel.trim(), " ").ifBlank { "Video" }
@@ -2336,6 +2449,7 @@ class MoviesMod : MainAPI() {
         if (sizeText.isNotBlank()) parts.add(sizeText)
         parts.add("[$mode]")
         parts.add("[$badge]")
+        parts.add(sourceTag(official))
         return parts.joinToString(" · ")
     }
 
