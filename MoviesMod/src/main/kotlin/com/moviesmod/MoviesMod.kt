@@ -247,8 +247,11 @@ class MoviesMod : MainAPI() {
     private data class WorkerProbe(
         val ok: Boolean = false,
         val video: Boolean = false,
-        val ranged: Boolean = false
-    )
+        val ranged: Boolean = false,
+        val code: Int = 0
+    ) {
+        val ambiguous: Boolean get() = code == 0 || code in 200..299 || code == 403 || code == 405 || code == 501
+    }
 
     private data class CachedWorkers(
         val candidates: List<WorkerCandidate>,
@@ -259,12 +262,13 @@ class MoviesMod : MainAPI() {
     private val workerProbeCache = ConcurrentHashMap<String, Pair<WorkerProbe, Long>>()
     private val workerListCache = ConcurrentHashMap<String, CachedWorkers>()
 
-    // Probes worker mirrors with a 1 KB Range request and reads only the response headers, so dead
-    // or expired Cloudflare workers (which resolve via wildcard DNS but hang or return 404/HTML) are
-    // never offered as playable sources (that caused black screens / ExoPlayer 2001/3003 errors).
-    // az-stream.animeflix workers take 3-8s to send headers (cold start), so the probe waits up
-    // to 11s; dead workers are still dropped and probes run in parallel so they add no serial
-    // delay beyond the slowest candidate.
+    // Probes worker mirrors and reads only the response headers, so dead or expired Cloudflare
+    // workers (which resolve via wildcard DNS but hang or return 404/HTML) are never offered as
+    // playable sources (that caused black screens / ExoPlayer 2001/3003 errors).
+    // A HEAD request is tried first: it answers in 1-3s even for az-stream cold starts (a Range
+    // GET can take 15s+ to send the first byte although the file streams fine), and dead tokens
+    // answer 404 immediately. When HEAD is unsupported/inconclusive a Range GET with a longer
+    // budget confirms the link instead of dropping a working slow mirror.
     private val probeClient by lazy {
         OkHttpClient.Builder()
             .dns(dohDns)
@@ -277,39 +281,65 @@ class MoviesMod : MainAPI() {
             .build()
     }
 
+    private val slowProbeClient by lazy {
+        OkHttpClient.Builder()
+            .dns(dohDns)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(22, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    private fun buildProbeRequest(url: String, referer: String, head: Boolean): Request {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", UA)
+            .header("Accept", "*/*")
+            .header("Referer", referer)
+        if (head) builder.head() else builder.header("Range", "bytes=0-1023")
+        return builder.build()
+    }
+
+    private fun evaluateProbe(response: okhttp3.Response): WorkerProbe {
+        val code = response.code
+        val contentType = response.header("Content-Type").orEmpty().lowercase(Locale.US)
+        val acceptRanges = response.header("Accept-Ranges").orEmpty().lowercase(Locale.US)
+        // Only real binary/media payloads count; HTML error pages, JSON errors and text/plain
+        // "not found" bodies must never become player sources.
+        val binaryType = contentType.startsWith("video/") ||
+            contentType.contains("octet-stream") || contentType.contains("matroska") ||
+            contentType.contains("mp4") || contentType.contains("zip") ||
+            contentType.contains("rar") || contentType.contains("7z") ||
+            contentType.contains("binary")
+        return WorkerProbe(
+            ok = code in 200..299 && binaryType,
+            video = contentType.startsWith("video/") ||
+                contentType.contains("matroska") ||
+                contentType.contains("mp4"),
+            ranged = code == 206 || acceptRanges.contains("bytes"),
+            code = code
+        )
+    }
+
     private suspend fun probeWorker(url: String, referer: String): WorkerProbe = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         workerProbeCache[url]?.let { (probe, savedAt) ->
             if (now - savedAt < WORKER_PROBE_TTL_MS) return@withContext probe
         }
-        val probe = runCatching {
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", UA)
-                .header("Accept", "*/*")
-                .header("Range", "bytes=0-1023")
-                .header("Referer", referer)
-                .build()
-            probeClient.newCall(request).execute().use { response ->
-                val code = response.code
-                val contentType = response.header("Content-Type").orEmpty().lowercase(Locale.US)
-                val acceptRanges = response.header("Accept-Ranges").orEmpty().lowercase(Locale.US)
-                // Only real binary/media payloads count; HTML error pages, JSON errors and
-                // text/plain "not found" bodies must never become player sources.
-                val binaryType = contentType.startsWith("video/") ||
-                    contentType.contains("octet-stream") || contentType.contains("matroska") ||
-                    contentType.contains("mp4") || contentType.contains("zip") ||
-                    contentType.contains("rar") || contentType.contains("7z") ||
-                    contentType.contains("binary")
-                WorkerProbe(
-                    ok = code in 200..299 && binaryType,
-                    video = contentType.startsWith("video/") ||
-                        contentType.contains("matroska") ||
-                        contentType.contains("mp4"),
-                    ranged = code == 206 || acceptRanges.contains("bytes")
-                )
-            }
-        }.onFailure { Log.d(TAG, "worker probe failed ${hostOf(url)}: ${it.message}") }.getOrDefault(WorkerProbe())
+        val host = hostOf(url)
+        val head = runCatching {
+            probeClient.newCall(buildProbeRequest(url, referer, head = true)).execute().use { evaluateProbe(it) }
+        }.onFailure { Log.d(TAG, "worker HEAD probe failed $host: ${it.message}") }.getOrNull()
+        var probe = head ?: WorkerProbe()
+        if (!probe.ok && probe.ambiguous) {
+            val get = runCatching {
+                slowProbeClient.newCall(buildProbeRequest(url, referer, head = false)).execute().use { evaluateProbe(it) }
+            }.onFailure { Log.d(TAG, "worker GET probe failed $host: ${it.message}") }.getOrNull()
+            if (get != null && (get.ok || head == null)) probe = get
+        }
         if (workerProbeCache.size > 500) workerProbeCache.clear()
         workerProbeCache[url] = probe to now
         probe
