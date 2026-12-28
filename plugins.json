@@ -645,14 +645,14 @@
     {
         "url": "https://raw.githubusercontent.com/OtakuArab/re-3arabi/builds/MoviesMod.cs3",
         "status": 1,
-        "version": 8,
+        "version": 9,
         "name": "MoviesMod",
         "internalName": "MoviesMod",
         "authors": [
             "OtakuArab"
         ],
         "description": "MoviesMod - \u0623\u0641\u0644\u0627\u0645 \u0648\u0645\u0633\u0644\u0633\u0644\u0627\u062a \u0647\u0646\u062f\u064a\u0629 \u0648\u0628\u0648\u0644\u064a\u0648\u0648\u062f \u0648\u0648\u064a\u0628 \u0633\u064a\u0631\u0641\u0631\u0627\u062a \u0628\u062c\u0648\u062f\u0627\u062a \u0645\u062a\u0639\u062f\u062f\u0629",
-        "fileSize": 142459,
+        "fileSize": 142513,
         "repositoryUrl": "https://github.com/OtakuArab/re-3arabi",
         "language": "en",
         "tvTypes": [
@@ -661,7 +661,7 @@
         ],
         "iconUrl": "https://moviesmod.ceo/wp-content/uploads/2024/06/favicon-3-200x200.png",
         "apiVersion": 1,
-        "fileHash": "sha256-4ca6d5952f88bb41676e534c66d5453c8ce163d2c6461a2ae7cd15aaa180cf6b"
+        "fileHash": "sha256-b4d2557ff0155488320fc8f1bcc33a140343a56ecf5ccba03c86999bcc86c9c5"
     },
     {
         "url": "https://raw.githubusercontent.com/OtakuArab/re-3arabi/builds/MyCimaProvider.cs3",
