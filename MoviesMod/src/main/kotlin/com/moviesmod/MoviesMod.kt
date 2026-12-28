@@ -194,9 +194,9 @@ class MoviesMod : MainAPI() {
     private val modproClient by lazy {
         OkHttpClient.Builder()
             .dns(modproDns)
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(13, TimeUnit.SECONDS)
-            .callTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -341,8 +341,8 @@ class MoviesMod : MainAPI() {
         private const val GOFILE_LANG = "en-US"
         private const val GOFILE_BUCKET_MS = 14_400_000L
         private const val CHAIN_CONCURRENCY = 16
-        private const val SOURCE_TIMEOUT_MS = 20_000L
-        private const val SID_CHAIN_TIMEOUT_MS = 18_000L
+        private const val SOURCE_TIMEOUT_MS = 25_000L
+        private const val SID_CHAIN_TIMEOUT_MS = 20_000L
         private const val SID_CACHE_MS = 10 * 60 * 1000L
         private const val DOH_CACHE_MS = 5 * 60 * 1000L
         private const val DOH_FAIL_CACHE_MS = 15 * 1000L
@@ -1568,14 +1568,14 @@ class MoviesMod : MainAPI() {
         }
         // 3) r.jina.ai last resort (one bounded attempt; retrying doubled the latency).
         val jinaText = runCatching {
-            withTimeoutOrNull(15_000) {
+            withTimeoutOrNull(10_000) {
                 app.get(
                     JINA_URL + url,
                     headers = baseHeaders() + mapOf(
                         "X-Return-Format" to "html",
                         "Accept" to "text/html"
                     ),
-                    timeout = 12
+                    timeout = 9
                 )
             }
         }.getOrNull()?.takeIf { it.code in 200..299 && it.text.isNotBlank() }?.text
