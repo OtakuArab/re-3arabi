@@ -29,6 +29,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
@@ -106,7 +107,7 @@ class AnimeFlix : MainAPI() {
         private const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val CACHE_MS = 10 * 60 * 1000L
-        private const val CHAIN_CONCURRENCY = 5
+        private const val CHAIN_CONCURRENCY = 8
 
         private val SPACES_REGEX = Regex("""\s+""")
         private val EPISODE_NUM_REGEX = Regex("""(?i)\b(?:episode|ep\.?|e)\s*0*(\d{1,4})\b""")
@@ -164,10 +165,10 @@ class AnimeFlix : MainAPI() {
         url: String,
         referer: String = "$mainUrl/",
         semaphore: Semaphore? = null,
-        timeout: Long = 40
+        timeout: Long = 15
     ): FetchedDocument? {
         var lastError: Exception? = null
-        for (attempt in 0 until 3) {
+        for (attempt in 0 until 2) {
             try {
                 val call = suspend {
                     app.get(url, headers = baseHeaders(), referer = referer, timeout = timeout)
@@ -181,7 +182,7 @@ class AnimeFlix : MainAPI() {
             } catch (e: Exception) {
                 lastError = e
             }
-            if (attempt < 2) delay(700L * (attempt + 1))
+            if (attempt < 1) delay(400L)
         }
         Log.e(TAG, "fetch failed $url: ${lastError?.message}")
         return null
@@ -192,8 +193,8 @@ class AnimeFlix : MainAPI() {
         referer: String,
         semaphore: Semaphore,
         allowRedirects: Boolean = true,
-        timeout: Long = 40,
-        attempts: Int = 3
+        timeout: Long = 15,
+        attempts: Int = 2
     ): NiceResponse? {
         for (attempt in 0 until attempts) {
             val res = runCatching {
@@ -213,7 +214,7 @@ class AnimeFlix : MainAPI() {
                 if (res.code in 200..399) return res
                 if (res.code == 404 || res.code == 410) return null
             }
-            if (attempt < attempts - 1) delay(500L * (attempt + 1))
+            if (attempt < attempts - 1) delay(300L)
         }
         return null
     }
@@ -431,7 +432,11 @@ class AnimeFlix : MainAPI() {
         } else {
             coroutineScope {
                 cards.map { card ->
-                    async { card to runCatching { fetchArchive(card.url, semaphore) }.getOrNull() }
+                    async {
+                        card to withTimeoutOrNull(20_000) {
+                            runCatching { fetchArchive(card.url, semaphore) }.getOrNull()
+                        }
+                    }
                 }.awaitAll()
             }
         }
@@ -778,7 +783,19 @@ class AnimeFlix : MainAPI() {
         semaphore: Semaphore,
         emitted: MutableSet<String>
     ): Boolean {
-        val res = requestWithRetry(fileUrl, referer, semaphore) ?: return false
+        // /file/<id> (Cloud Watch link) and /zfile/<id> (worker mirrors) are independent pages,
+        // so request them at the same time and shave the zfile round-trip off the response time.
+        val driveId = pathOf(fileUrl).takeIf { it.startsWith("/file/") }
+            ?.substringAfter("/file/")?.substringBefore("/")?.takeIf { it.isNotBlank() }
+        val guessedZfileUrl = driveId?.let { "$DRIVESEED_URL/zfile/$it" }
+        val (res, prefetchedZ) = coroutineScope {
+            val fileDeferred = async { requestWithRetry(fileUrl, referer, semaphore) }
+            val zDeferred = guessedZfileUrl?.let { zu ->
+                async { requestWithRetry(zu, fileUrl, semaphore) }
+            }
+            fileDeferred.await() to zDeferred?.await()
+        }
+        if (res == null) return false
         val doc = res.document
         val finalUrl = res.url.ifBlank { fileUrl }
         val fileName = cleanFileName(doc.title())
@@ -812,46 +829,45 @@ class AnimeFlix : MainAPI() {
         // Some files hide those mirrors behind a Cloudflare Turnstile "Generate Cloud Link" button;
         // the token cannot be produced without solving the captcha, so only direct mirrors are used
         // (the file's "Cloud Download" r2.dev link above stays available as [Watch]).
-        val zfileUrl = doc.select("a[href*='/zfile/']")
-            .map { absoluteUrl(finalUrl, it.attr("href").trim()) }
-            .firstOrNull { it.startsWith("http") }
-            ?: pathOf(finalUrl).takeIf { it.startsWith("/file/") }
-                ?.let { "$DRIVESEED_URL/zfile/${it.substringAfterLast('/')}" }
-        if (!zfileUrl.isNullOrBlank()) {
-            val zRes = requestWithRetry(zfileUrl, finalUrl, semaphore)
-            if (zRes != null) {
-                val zDoc = zRes.document
-                val zBase = zRes.url.ifBlank { zfileUrl }
-                val seenWorkers = mutableSetOf<String>()
-                for (el in zDoc.select("a[href], [data-url]")) {
-                    val raw = if (el.hasAttr("href")) el.attr("href") else el.attr("data-url")
-                    val href = absoluteUrl(zBase, raw.trim())
-                    if (!href.startsWith("http")) continue
-                    if (!hostOf(href).contains("workers.dev")) continue
-                    if (!seenWorkers.add(urlKey(href))) continue
-                    if (!emitted.add(href)) continue
-                    val text = cleanText(el.text())
-                    val isZip = text.contains("zip", true) || text.contains("rar", true) ||
-                        href.substringBefore("?").lowercase().contains(".zip")
-                    val badge = if (isZip) "ZIP" else linkBadge(href, fileName)
-                    val server = if (isZip) "DriveSeed Zip" else "DriveSeed File"
-                    val nameFile = when {
-                        fileName.isBlank() -> title
-                        isZip -> "$fileName.zip"
-                        else -> fileName
-                    }
-                    callback(newExtractorLink(
-                        source = "AnimeFlix · $server [Download] [$badge]",
-                        name = buildLinkName(nameFile, size, "Download", badge),
-                        url = href,
-                        type = ExtractorLinkType.VIDEO
-                    ) {
-                        this.referer = zBase
-                        this.quality = quality
-                        this.headers = mapOf("User-Agent" to UA, "Referer" to zBase)
-                    })
-                    found = true
+        val zRes = prefetchedZ ?: run {
+            // Fallback for an unexpected /file/<id> URL: use a zfile link listed on the page.
+            val listedZfile = doc.select("a[href*='/zfile/']")
+                .map { absoluteUrl(finalUrl, it.attr("href").trim()) }
+                .firstOrNull { it.startsWith("http") && it != guessedZfileUrl }
+            if (listedZfile != null) requestWithRetry(listedZfile, finalUrl, semaphore) else null
+        }
+        if (zRes != null) {
+            val zDoc = zRes.document
+            val zBase = zRes.url.ifBlank { guessedZfileUrl ?: finalUrl }
+            val seenWorkers = mutableSetOf<String>()
+            for (el in zDoc.select("a[href], [data-url]")) {
+                val raw = if (el.hasAttr("href")) el.attr("href") else el.attr("data-url")
+                val href = absoluteUrl(zBase, raw.trim())
+                if (!href.startsWith("http")) continue
+                if (!hostOf(href).contains("workers.dev")) continue
+                if (!seenWorkers.add(urlKey(href))) continue
+                if (!emitted.add(href)) continue
+                val text = cleanText(el.text())
+                val isZip = text.contains("zip", true) || text.contains("rar", true) ||
+                    href.substringBefore("?").lowercase().contains(".zip")
+                val badge = if (isZip) "ZIP" else linkBadge(href, fileName)
+                val server = if (isZip) "DriveSeed Zip" else "DriveSeed File"
+                val nameFile = when {
+                    fileName.isBlank() -> title
+                    isZip -> "$fileName.zip"
+                    else -> fileName
                 }
+                callback(newExtractorLink(
+                    source = "AnimeFlix · $server [Download] [$badge]",
+                    name = buildLinkName(nameFile, size, "Download", badge),
+                    url = href,
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = zBase
+                    this.quality = quality
+                    this.headers = mapOf("User-Agent" to UA, "Referer" to zBase)
+                })
+                found = true
             }
         }
         return found

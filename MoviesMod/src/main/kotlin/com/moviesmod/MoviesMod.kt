@@ -35,6 +35,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -137,14 +138,27 @@ class MoviesMod : MainAPI() {
     )
 
     private val modproCache = ConcurrentHashMap<String, Pair<FetchedPage, Long>>()
+    private val dnsFallbackHosts = ConcurrentHashMap.newKeySet<String>()
+    private val sidCache = ConcurrentHashMap<String, Pair<ResolvedDrivePage, Long>>()
+
+    private data class ResolvedDrivePage(
+        val url: String,
+        val page: FetchedPage
+    )
 
     // links.modpro.blog is blocked by some ISP DNS resolvers while episodes.modpro.blog
-    // (same Cloudflare zone) resolves fine, so retry failed modpro lookups with those IPs.
+    // (same Cloudflare zone) resolves fine, so resolve that subdomain through the sibling hosts
+    // instead of waiting on the broken system resolver.
     private val modproDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
-            val system = runCatching { Dns.SYSTEM.lookup(hostname) }.getOrNull()
-            if (!system.isNullOrEmpty()) return system
-            if (hostname.endsWith("modpro.blog")) {
+            val lower = hostname.lowercase()
+            if (!lower.startsWith("links.") || !lower.endsWith("modpro.blog")) {
+                val system = runCatching { Dns.SYSTEM.lookup(hostname) }.getOrNull()
+                if (!system.isNullOrEmpty()) return system
+            }
+            if (lower.endsWith("modpro.blog")) {
+                // Remember which subdomains need the DNS fallback so later requests skip NiceHttp.
+                dnsFallbackHosts.add(lower)
                 for (fallbackHost in listOf("episodes.modpro.blog", "www.modpro.blog")) {
                     val fallback = runCatching { Dns.SYSTEM.lookup(fallbackHost) }.getOrNull()
                     if (!fallback.isNullOrEmpty()) return fallback
@@ -162,8 +176,8 @@ class MoviesMod : MainAPI() {
     private val modproClient by lazy {
         OkHttpClient.Builder()
             .dns(modproDns)
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -213,7 +227,8 @@ class MoviesMod : MainAPI() {
         private const val GOFILE_WT_SECRET = "12af056dacea0b"
         private const val GOFILE_LANG = "en-US"
         private const val GOFILE_BUCKET_MS = 14_400_000L
-        private const val CHAIN_CONCURRENCY = 8
+        private const val CHAIN_CONCURRENCY = 10
+        private const val SID_CACHE_MS = 10 * 60 * 1000L
         private const val MAX_CHAIN_STEPS = 10
         private val ADDED_EPISODE_REGEX =
             Regex("""\s*\[\s*E\d+(?:\s*[-–]\s*E?\d+)?\s+Added\s*]""", RegexOption.IGNORE_CASE)
@@ -285,7 +300,7 @@ class MoviesMod : MainAPI() {
         url: String,
         referer: String? = null,
         headers: Map<String, String> = emptyMap(),
-        timeout: Long = 40,
+        timeout: Long = 20,
         allowRedirects: Boolean = true
     ): NiceResponse? {
         return runCatching {
@@ -530,7 +545,7 @@ class MoviesMod : MainAPI() {
 
     private suspend fun sbsGetDocument(url: String): Pair<String, Document>? {
         val res = runCatching {
-            app.get(url, headers = baseHeaders(), referer = "$SBS_URL/", timeout = 35)
+            app.get(url, headers = baseHeaders(), referer = "$SBS_URL/", timeout = 15)
         }.onFailure { Log.e(TAG, "sbs get failed $url: ${it.message}") }.getOrNull() ?: return null
         if (res.code !in 200..299) return null
         val document = res.document
@@ -571,7 +586,7 @@ class MoviesMod : MainAPI() {
             else -> "$LEGACY_URL/$path" + if (page <= 1) "" else "?page=$page"
         }
         val document = runCatching {
-            app.get(url, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 35).document
+            app.get(url, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 15).document
         }.onFailure { Log.e(TAG, "legacy main page failed $url (${it.message})") }.getOrNull() ?: return null
         if (isCloudflareChallenge(document)) return null
         val items = document.select("a.mc").mapNotNull { it.toSearchResponse() }.distinctBy { it.url }
@@ -591,7 +606,7 @@ class MoviesMod : MainAPI() {
                 "$LEGACY_URL/search.php?q=$encoded",
                 headers = baseHeaders(),
                 referer = "$LEGACY_URL/",
-                timeout = 35
+                timeout = 15
             ).document
         }.getOrNull() ?: return emptyList()
         if (isCloudflareChallenge(document)) return emptyList()
@@ -679,7 +694,7 @@ class MoviesMod : MainAPI() {
         val host = hostOf(url)
         if (host.contains("moviesmod.sbs")) {
             val res = runCatching {
-                app.get(url, headers = baseHeaders(), referer = "$SBS_URL/", timeout = 40)
+                app.get(url, headers = baseHeaders(), referer = "$SBS_URL/", timeout = 20)
             }.getOrNull() ?: throw Exception("تعذر تحميل الصفحة: $url")
             if (res.code !in 200..299) throw Exception("تعذر تحميل الصفحة: $url")
             return loadSbs(url, res.document)
@@ -689,7 +704,7 @@ class MoviesMod : MainAPI() {
             fetchCeoDocumentSafe(url, "$CEO_URL/")
         } else {
             runCatching {
-                app.get(url, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 40).document
+                app.get(url, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 20).document
             }.getOrNull()
         } ?: throw Exception("تعذر تحميل الصفحة: $url")
 
@@ -886,7 +901,7 @@ class MoviesMod : MainAPI() {
         // Every quality/season block points to its own episodes.modpro.blog page that lists the
         // individual Episode N sid links. Fetch them in parallel and merge the qualities per episode.
         val fetched = if (episodeBlocks.isEmpty()) emptyList() else coroutineScope {
-            val semaphore = Semaphore(6)
+            val semaphore = Semaphore(8)
             episodeBlocks.map { block ->
                 async {
                     semaphore.withPermit {
@@ -1004,9 +1019,11 @@ class MoviesMod : MainAPI() {
             val seriesTitle = title.replace(
                 Regex("""(?i)\s*\(\s*season\s*[\d\s\-–&,]+\s*\)\s*$"""), ""
             ).trim().ifBlank { title }
-            val episodes = runCatching {
-                buildCeoEpisodes(url, seriesTitle, episodeBlocks, batchBlocks, poster)
-            }.onFailure { Log.e(TAG, "ceo episodes failed for $url: ${it.message}") }.getOrDefault(emptyList())
+            val episodes = withTimeoutOrNull(30_000) {
+                runCatching {
+                    buildCeoEpisodes(url, seriesTitle, episodeBlocks, batchBlocks, poster)
+                }.onFailure { Log.e(TAG, "ceo episodes failed for $url: ${it.message}") }.getOrDefault(emptyList())
+            } ?: emptyList()
             if (episodes.isNotEmpty()) {
                 return newTvSeriesLoadResponse(seriesTitle, url, TvType.TvSeries, episodes) {
                     this.posterUrl = poster
@@ -1153,7 +1170,7 @@ class MoviesMod : MainAPI() {
         val mmdlUrl = source.url.trim()
         if (!mmdlUrl.startsWith("http")) return false
         val res = semaphore.withPermit {
-            runCatching { app.get(mmdlUrl, headers = baseHeaders(), referer = "$SBS_URL/", timeout = 35) }.getOrNull()
+            runCatching { app.get(mmdlUrl, headers = baseHeaders(), referer = "$SBS_URL/", timeout = 15) }.getOrNull()
         } ?: return false
         if (res.code !in 200..299) return false
         val doc = res.document
@@ -1170,7 +1187,7 @@ class MoviesMod : MainAPI() {
             if (!goUrl.startsWith("http")) continue
             val loc = semaphore.withPermit {
                 runCatching {
-                    app.get(goUrl, headers = baseHeaders(), referer = mmdlUrl, allowRedirects = false, timeout = 30)
+                    app.get(goUrl, headers = baseHeaders(), referer = mmdlUrl, allowRedirects = false, timeout = 15)
                 }.getOrNull()
             } ?: continue
             val target = when {
@@ -1290,10 +1307,15 @@ class MoviesMod : MainAPI() {
     }
 
     private suspend fun fetchModproPageNetwork(url: String): FetchedPage? {
+        val host = hostOf(url)
         // 1) Normal NiceHttp request (works for episodes.modpro.blog and most mirrors).
-        repeat(2) { attempt ->
+        //    links.modpro.blog (and any modpro host already seen failing system DNS) is known to
+        //    stall on broken ISP resolvers, so skip NiceHttp and go straight to modproClient.
+        val skipNiceHttp = host.endsWith("modpro.blog") &&
+            (host.startsWith("links.") || host in dnsFallbackHosts)
+        if (!skipNiceHttp) {
             val direct = runCatching {
-                app.get(url, headers = baseHeaders(), referer = "$CEO_URL/", timeout = 25)
+                app.get(url, headers = baseHeaders(), referer = "$CEO_URL/", timeout = 15)
             }.getOrNull()
             if (direct != null && direct.code in 200..299) {
                 val doc = runCatching { direct.document }.getOrNull()
@@ -1301,32 +1323,41 @@ class MoviesMod : MainAPI() {
                     return FetchedPage(url = direct.url.ifBlank { url }, text = direct.text)
                 }
             }
-            if (attempt == 0) delay(400)
         }
         // 2) Dedicated OkHttp client with a DNS fallback for links.modpro.blog
         //    (some ISP resolvers fail to resolve that subdomain while the zone resolves fine).
+        val clientHtml = fetchWithModproClient(url)
+        if (!clientHtml.isNullOrBlank()) {
+            val doc = runCatching { Jsoup.parse(clientHtml, url) }.getOrNull()
+            if (doc != null && !isCloudflareChallenge(doc)) {
+                return FetchedPage(url = url, text = clientHtml)
+            }
+        }
+        // 3) r.jina.ai last resort (covers origin 429 rate-limits; may itself be rate-limited).
         repeat(2) { attempt ->
-            val html = fetchWithModproClient(url)
-            if (!html.isNullOrBlank()) {
-                val doc = runCatching { Jsoup.parse(html, url) }.getOrNull()
+            val text = runCatching {
+                withTimeoutOrNull(20_000) {
+                    app.get(
+                        JINA_URL + url,
+                        headers = baseHeaders() + mapOf(
+                            "X-Return-Format" to "html",
+                            "Accept" to "text/html"
+                        ),
+                        timeout = 18
+                    )
+                }
+            }.getOrNull()?.takeIf { it.code in 200..299 && it.text.isNotBlank() }?.text
+            if (!text.isNullOrBlank() &&
+                (text.contains("sid=", true) || text.contains("thenaukriadda", true) || text.contains("entry-content", true))
+            ) {
+                val doc = runCatching { Jsoup.parse(text, url) }.getOrNull()
                 if (doc != null && !isCloudflareChallenge(doc)) {
-                    return FetchedPage(url = url, text = html)
+                    return FetchedPage(url = url, text = text)
                 }
             }
-            if (attempt == 0) delay(400)
+            if (attempt == 0) delay(700)
         }
-        // 3) r.jina.ai last resort (may be rate-limited/unavailable).
-        return runCatching {
-            app.get(
-                JINA_URL + url,
-                headers = baseHeaders() + mapOf(
-                    "X-Return-Format" to "html",
-                    "Accept" to "text/html"
-                ),
-                timeout = 50
-            )
-        }.getOrNull()?.takeIf { it.code in 200..299 && it.text.isNotBlank() }
-            ?.let { FetchedPage(url = url, text = it.text) }
+        return null
     }
 
     // NiceHttp's FormBody uses addEncoded(), so values must be form-urlencoded before being passed,
@@ -1354,7 +1385,7 @@ class MoviesMod : MainAPI() {
                 data = encodeFormData(data),
                 headers = headers,
                 cookies = jar,
-                timeout = 35
+                timeout = 15
             )
         }.onFailure { Log.e(TAG, "thenaukriadda POST failed $url: ${it.message}") }.getOrNull() ?: return null
         if (res.code !in 200..299) {
@@ -1369,7 +1400,7 @@ class MoviesMod : MainAPI() {
         val seen = mutableSetOf<String>()
 
         var currentRes = runCatching {
-            app.get(sidUrl, headers = baseHeaders(), timeout = 35)
+            app.get(sidUrl, headers = baseHeaders(), timeout = 15)
         }.getOrNull() ?: return null
         if (currentRes.code !in 200..299) return null
         mergeCookies(jar, currentRes)
@@ -1439,7 +1470,7 @@ class MoviesMod : MainAPI() {
                         headers = baseHeaders(),
                         referer = "$THENAUKRI_URL/",
                         cookies = goCookies.toMap(),
-                        timeout = 35
+                        timeout = 15
                     )
                 }.getOrNull() ?: return null
                 if (next.code !in 200..399) return null
@@ -1462,7 +1493,7 @@ class MoviesMod : MainAPI() {
                         headers = baseHeaders(),
                         referer = pageUrl,
                         cookies = jar.toMap(),
-                        timeout = 35
+                        timeout = 15
                     )
                 }.getOrNull() ?: return null
                 if (next.code !in 200..399) return null
@@ -1476,6 +1507,20 @@ class MoviesMod : MainAPI() {
             return null
         }
         return null
+    }
+
+    // Caches resolved driveseed /file pages for a few minutes so reopening an episode/movie
+    // does not repeat the whole sid -> landing -> hop -> driveseed chain.
+    private suspend fun resolveSidPage(sidUrl: String): ResolvedDrivePage? {
+        val now = System.currentTimeMillis()
+        sidCache[sidUrl]?.let { (hit, savedAt) ->
+            if (now - savedAt < SID_CACHE_MS) return hit
+        }
+        val (url, res) = resolveSidChain(sidUrl) ?: return null
+        val resolved = ResolvedDrivePage(url = url, page = FetchedPage(url = url, text = res.text))
+        if (sidCache.size > 200) sidCache.clear()
+        sidCache[sidUrl] = resolved to now
+        return resolved
     }
 
     private fun collectSidLinks(page: FetchedPage, out: MutableSet<String>) {
@@ -1513,13 +1558,12 @@ class MoviesMod : MainAPI() {
 
     private suspend fun collectDriveLinks(
         fileUrl: String,
-        fileRes: NiceResponse,
+        fileDoc: Document,
         source: LinkSource,
         pageTitle: String,
         callback: (ExtractorLink) -> Unit,
         emitted: MutableSet<String>
     ): Boolean {
-        val fileDoc = fileRes.document
         val filePath = runCatching { URI(fileUrl).path.orEmpty() }.getOrDefault("")
         if (filePath.startsWith("/list/")) {
             // Batch page: a list of /file/<id> entries (e.g. all episodes of a season or zip mirrors)
@@ -1538,11 +1582,11 @@ class MoviesMod : MainAPI() {
                     async {
                         listSemaphore.withPermit {
                             val res = runCatching {
-                                app.get(listFileUrl, headers = baseHeaders(), referer = fileUrl, timeout = 35)
+                                app.get(listFileUrl, headers = baseHeaders(), referer = fileUrl, timeout = 15)
                             }.getOrNull()
                             if (res == null || res.code !in 200..299) return@withPermit false
                             runCatching {
-                                collectDriveLinks(listFileUrl, res, source, listTitle, callback, emitted)
+                                collectDriveLinks(listFileUrl, res.document, source, listTitle, callback, emitted)
                             }.onFailure { Log.e(TAG, "list file failed $listFileUrl: ${it.message}") }.getOrDefault(false)
                         }
                     }
@@ -1638,76 +1682,84 @@ class MoviesMod : MainAPI() {
             }
         }
 
-        for ((wUrl, label) in wfileEntries) {
-            val subRes = runCatching {
-                app.get(wUrl, headers = baseHeaders(), referer = fileUrl, timeout = 35)
-            }.getOrNull() ?: continue
-            if (subRes.code !in 200..299) continue
-            var subDoc = subRes.document
-            var subFinalUrl = subRes.url.ifBlank { wUrl }
-            var hasWorkers = subDoc.select("a[href*='workers.dev'], [data-url*='workers.dev']").isNotEmpty()
-            if (!hasWorkers) {
-                val refreshForm = subDoc.selectFirst("form#refreshfile, form[action*='/refresh/']")
-                if (refreshForm != null) {
-                    val action = absoluteUrl(subFinalUrl, refreshForm.attr("action"))
-                    val refreshed = runCatching {
-                        app.post(
-                            action,
-                            data = encodeFormData(formFields(refreshForm)),
-                            headers = baseHeaders(),
-                            referer = subFinalUrl,
-                            cookies = subRes.cookies,
-                            timeout = 35
-                        )
-                    }.getOrNull()
-                    if (refreshed != null && refreshed.code in 200..299) {
-                        val candidate = refreshed.document
-                        if (candidate.select("a[href*='workers.dev'], [data-url*='workers.dev']").isNotEmpty()) {
-                            subDoc = candidate
-                            subFinalUrl = refreshed.url.ifBlank { action }
-                            hasWorkers = true
-                        } else {
-                            extractJsRedirect(refreshed.text)?.let { redir ->
-                                val nextUrl = absoluteUrl(refreshed.url.ifBlank { action }, redir)
-                                val next = runCatching {
-                                    app.get(
-                                        nextUrl,
-                                        headers = baseHeaders(),
-                                        referer = refreshed.url.ifBlank { action },
-                                        cookies = refreshed.cookies,
-                                        timeout = 35
-                                    )
-                                }.getOrNull()
-                                if (next != null && next.code in 200..299) {
-                                    subDoc = next.document
-                                    subFinalUrl = next.url.ifBlank { nextUrl }
-                                    hasWorkers = subDoc.select("a[href*='workers.dev'], [data-url*='workers.dev']").isNotEmpty()
+        // /wfile (worker mirrors + refresh form) and /zfile (original + zip mirrors) are independent
+        // pages, so fetch them in parallel instead of one after the other.
+        coroutineScope {
+            val wfileJobs = wfileEntries.map { (wUrl, label) ->
+                async {
+                    val subRes = runCatching {
+                        app.get(wUrl, headers = baseHeaders(), referer = fileUrl, timeout = 15)
+                    }.getOrNull() ?: return@async
+                    if (subRes.code !in 200..299) return@async
+                    var subDoc = subRes.document
+                    var subFinalUrl = subRes.url.ifBlank { wUrl }
+                    var hasWorkers = subDoc.select("a[href*='workers.dev'], [data-url*='workers.dev']").isNotEmpty()
+                    if (!hasWorkers) {
+                        val refreshForm = subDoc.selectFirst("form#refreshfile, form[action*='/refresh/']")
+                        if (refreshForm != null) {
+                            val action = absoluteUrl(subFinalUrl, refreshForm.attr("action"))
+                            val refreshed = runCatching {
+                                app.post(
+                                    action,
+                                    data = encodeFormData(formFields(refreshForm)),
+                                    headers = baseHeaders(),
+                                    referer = subFinalUrl,
+                                    cookies = subRes.cookies,
+                                    timeout = 15
+                                )
+                            }.getOrNull()
+                            if (refreshed != null && refreshed.code in 200..299) {
+                                val candidate = refreshed.document
+                                if (candidate.select("a[href*='workers.dev'], [data-url*='workers.dev']").isNotEmpty()) {
+                                    subDoc = candidate
+                                    subFinalUrl = refreshed.url.ifBlank { action }
+                                    hasWorkers = true
+                                } else {
+                                    extractJsRedirect(refreshed.text)?.let { redir ->
+                                        val nextUrl = absoluteUrl(refreshed.url.ifBlank { action }, redir)
+                                        val next = runCatching {
+                                            app.get(
+                                                nextUrl,
+                                                headers = baseHeaders(),
+                                                referer = refreshed.url.ifBlank { action },
+                                                cookies = refreshed.cookies,
+                                                timeout = 15
+                                            )
+                                        }.getOrNull()
+                                        if (next != null && next.code in 200..299) {
+                                            subDoc = next.document
+                                            subFinalUrl = next.url.ifBlank { nextUrl }
+                                            hasWorkers = subDoc.select("a[href*='workers.dev'], [data-url*='workers.dev']").isNotEmpty()
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    if (hasWorkers) emitWorkersFrom(subDoc, subFinalUrl, label)
                 }
             }
-            if (hasWorkers) emitWorkersFrom(subDoc, subFinalUrl, label)
-        }
-
-        for (zUrl in zfileUrls) {
-            val subRes = runCatching {
-                app.get(zUrl, headers = baseHeaders(), referer = fileUrl, timeout = 35)
-            }.getOrNull() ?: continue
-            if (subRes.code !in 200..299) continue
-            val subDoc = subRes.document
-            val finalZUrl = subRes.url.ifBlank { zUrl }
-            subDoc.select("a[href]").forEach { a ->
-                val href = absoluteUrl(finalZUrl, a.attr("href").trim())
-                if (!href.startsWith("http")) return@forEach
-                if (!hostOf(href).contains("workers.dev")) return@forEach
-                val text = cleanServerText(a.text())
-                val isZip = text.contains("zip", true) || linkBadge(href, fileName) == "ZIP"
-                val serverLabel = if (isZip) "DriveSeed Zip" else "DriveSeed Original"
-                val badge = if (isZip) "ZIP" else linkBadge(href, fileName)
-                emitWorkersOne(href, finalZUrl, serverLabel, badge)
+            val zfileJobs = zfileUrls.map { zUrl ->
+                async {
+                    val subRes = runCatching {
+                        app.get(zUrl, headers = baseHeaders(), referer = fileUrl, timeout = 15)
+                    }.getOrNull() ?: return@async
+                    if (subRes.code !in 200..299) return@async
+                    val subDoc = subRes.document
+                    val finalZUrl = subRes.url.ifBlank { zUrl }
+                    subDoc.select("a[href]").forEach { a ->
+                        val href = absoluteUrl(finalZUrl, a.attr("href").trim())
+                        if (!href.startsWith("http")) return@forEach
+                        if (!hostOf(href).contains("workers.dev")) return@forEach
+                        val text = cleanServerText(a.text())
+                        val isZip = text.contains("zip", true) || linkBadge(href, fileName) == "ZIP"
+                        val serverLabel = if (isZip) "DriveSeed Zip" else "DriveSeed Original"
+                        val badge = if (isZip) "ZIP" else linkBadge(href, fileName)
+                        emitWorkersOne(href, finalZUrl, serverLabel, badge)
+                    }
+                }
             }
+            (wfileJobs + zfileJobs).awaitAll()
         }
         return found
     }
@@ -1764,7 +1816,7 @@ class MoviesMod : MainAPI() {
             sidLinks.map { sid ->
                 async {
                     semaphore.withPermit {
-                        runCatching { resolveSidChain(sid) }
+                        runCatching { resolveSidPage(sid) }
                             .onFailure { Log.e(TAG, "sid chain failed $sid: ${it.message}") }
                             .getOrNull()
                     }
@@ -1774,10 +1826,11 @@ class MoviesMod : MainAPI() {
 
         // A /list/ batch page already contains every /file/<id> it covers; skip those singles to avoid duplicates.
         val listFileKeys = mutableSetOf<String>()
-        resolved.forEach { (url, res) ->
+        resolved.forEach { target ->
+            val url = target.url
             val p = runCatching { URI(url).path.orEmpty() }.getOrDefault("")
             if (p.startsWith("/list/")) {
-                res.document.select("a[href]").forEach { a ->
+                target.page.document.select("a[href]").forEach { a ->
                     val abs = absoluteUrl(url, a.attr("href").trim())
                     if (!isDriveTargetUrl(abs)) return@forEach
                     val ap = runCatching { URI(abs).path.orEmpty() }.getOrDefault("")
@@ -1785,16 +1838,16 @@ class MoviesMod : MainAPI() {
                 }
             }
         }
-        val targets = resolved.filterNot { (url, _) -> urlKey(url) in listFileKeys }
+        val targets = resolved.filterNot { urlKey(it.url) in listFileKeys }
         val directTargets = directFiles.filterNot { urlKey(it) in listFileKeys }
 
         val collectResults = coroutineScope {
-            val fromResolved = targets.map { (fileUrl, fileRes) ->
+            val fromResolved = targets.map { target ->
                 async {
                     semaphore.withPermit {
                         runCatching {
-                            collectDriveLinks(fileUrl, fileRes, source, pageTitle, callback, emitted)
-                        }.onFailure { Log.e(TAG, "driveseed collect failed $fileUrl: ${it.message}") }.getOrDefault(false)
+                            collectDriveLinks(target.url, target.page.document, source, pageTitle, callback, emitted)
+                        }.onFailure { Log.e(TAG, "driveseed collect failed ${target.url}: ${it.message}") }.getOrDefault(false)
                     }
                 }
             }
@@ -1802,11 +1855,11 @@ class MoviesMod : MainAPI() {
                 async {
                     semaphore.withPermit {
                         val res = runCatching {
-                            app.get(fileUrl, headers = baseHeaders(), referer = "$DRIVESEED_URL/", timeout = 35)
+                            app.get(fileUrl, headers = baseHeaders(), referer = "$DRIVESEED_URL/", timeout = 15)
                         }.getOrNull()
                         if (res == null || res.code !in 200..299) return@withPermit false
                         runCatching {
-                            collectDriveLinks(fileUrl, res, source, pageTitle, callback, emitted)
+                            collectDriveLinks(fileUrl, res.document, source, pageTitle, callback, emitted)
                         }.onFailure { Log.e(TAG, "driveseed collect failed $fileUrl: ${it.message}") }.getOrDefault(false)
                     }
                 }
@@ -1819,7 +1872,7 @@ class MoviesMod : MainAPI() {
     private suspend fun processSource(source: LinkSource, callback: (ExtractorLink) -> Unit): Boolean {
         val cloudUrl = source.url
         val doc = runCatching {
-            app.get(cloudUrl, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 40).document
+            app.get(cloudUrl, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 20).document
         }.getOrNull() ?: return false
         val fileName = doc.selectFirst("h1.file-title")?.text()?.trim().orEmpty()
         val baseQuality = qualityFromText(source.label, fileName)
@@ -1870,14 +1923,14 @@ class MoviesMod : MainAPI() {
     ): Boolean {
         if (serverLabel == "GoFile") {
             val goFileUrl = runCatching {
-                app.get(href, headers = baseHeaders(), referer = cloudUrl, timeout = 35).url
+                app.get(href, headers = baseHeaders(), referer = cloudUrl, timeout = 15).url
             }.getOrNull()
             if (goFileUrl.isNullOrBlank()) return false
             return extractGoFile(goFileUrl, serverLabel, fileName, quality, sizeLabel, callback)
         }
 
         val res = runCatching {
-            app.get(href, headers = baseHeaders(), referer = cloudUrl, allowRedirects = false, timeout = 30)
+            app.get(href, headers = baseHeaders(), referer = cloudUrl, allowRedirects = false, timeout = 15)
         }.getOrNull() ?: return false
         val linkLabel = displayLabel(rowLabel, fileName)
         if (res.code !in 300..399) {
@@ -1919,7 +1972,7 @@ class MoviesMod : MainAPI() {
             val body = app.get(
                 "https://pixeldrain.com/api/file/$id/info",
                 headers = baseHeaders(),
-                timeout = 20
+                timeout = 10
             ).text
             val json = JSONObject(body)
             val name = json.optString("name")
@@ -1935,7 +1988,7 @@ class MoviesMod : MainAPI() {
                 url,
                 headers = baseHeaders() + mapOf("Range" to "bytes=0-0"),
                 referer = referer,
-                timeout = 15
+                timeout = 8
             )
             val total = res.headers["content-range"]?.substringAfterLast("/")?.trim()?.toLongOrNull()
             if (total != null && total > 0) {
@@ -1960,7 +2013,8 @@ class MoviesMod : MainAPI() {
         val token = runCatching {
             val res = app.post(
                 "https://api.gofile.io/accounts",
-                headers = mapOf("User-Agent" to UA)
+                headers = mapOf("User-Agent" to UA),
+                timeout = 10
             ).text
             JSONObject(res).optJSONObject("data")?.optString("token").orEmpty()
         }.getOrNull().orEmpty()
@@ -1978,7 +2032,7 @@ class MoviesMod : MainAPI() {
                     "Accept-Language" to "en-US,en;q=0.9",
                     "User-Agent" to UA
                 ),
-                timeout = 30
+                timeout = 15
             ).text
         }.getOrNull() ?: return false
         val dataObj = runCatching { JSONObject(body).optJSONObject("data") }.getOrNull() ?: return false
@@ -2058,7 +2112,7 @@ class MoviesMod : MainAPI() {
     ): Boolean {
         if (depth > 2) return false
         val res = runCatching {
-            app.get(url, headers = baseHeaders(), referer = referer, timeout = 35)
+            app.get(url, headers = baseHeaders(), referer = referer, timeout = 15)
         }.getOrNull() ?: return false
         val finalUrl = res.url
         val host = hostOf(finalUrl)
