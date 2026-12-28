@@ -238,6 +238,80 @@ class MoviesMod : MainAPI() {
     private val dohCache = ConcurrentHashMap<String, Pair<List<InetAddress>, Long>>()
     private val dohFailCache = ConcurrentHashMap<String, Long>()
 
+    private data class WorkerCandidate(
+        val href: String,
+        val label: String,
+        val badgeOverride: String? = null
+    )
+
+    private data class WorkerProbe(
+        val ok: Boolean = false,
+        val video: Boolean = false,
+        val ranged: Boolean = false
+    )
+
+    private data class CachedWorkers(
+        val candidates: List<WorkerCandidate>,
+        val referer: String,
+        val savedAt: Long
+    )
+
+    private val workerProbeCache = ConcurrentHashMap<String, Pair<WorkerProbe, Long>>()
+    private val workerListCache = ConcurrentHashMap<String, CachedWorkers>()
+
+    // Probes worker mirrors with a 1 KB Range request and reads only the response headers, so dead
+    // or expired Cloudflare workers (which resolve via wildcard DNS but hang or return 404/HTML) are
+    // never offered as playable sources (that caused black screens / ExoPlayer 2001/3003 errors).
+    private val probeClient by lazy {
+        OkHttpClient.Builder()
+            .dns(dohDns)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(7, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    private suspend fun probeWorker(url: String, referer: String): WorkerProbe = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        workerProbeCache[url]?.let { (probe, savedAt) ->
+            if (now - savedAt < WORKER_PROBE_TTL_MS) return@withContext probe
+        }
+        val probe = runCatching {
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", UA)
+                .header("Accept", "*/*")
+                .header("Range", "bytes=0-1023")
+                .header("Referer", referer)
+                .build()
+            probeClient.newCall(request).execute().use { response ->
+                val code = response.code
+                val contentType = response.header("Content-Type").orEmpty().lowercase(Locale.US)
+                val acceptRanges = response.header("Accept-Ranges").orEmpty().lowercase(Locale.US)
+                // Only real binary/media payloads count; HTML error pages, JSON errors and
+                // text/plain "not found" bodies must never become player sources.
+                val binaryType = contentType.startsWith("video/") ||
+                    contentType.contains("octet-stream") || contentType.contains("matroska") ||
+                    contentType.contains("mp4") || contentType.contains("zip") ||
+                    contentType.contains("rar") || contentType.contains("7z") ||
+                    contentType.contains("binary")
+                WorkerProbe(
+                    ok = code in 200..299 && binaryType,
+                    video = contentType.startsWith("video/") ||
+                        contentType.contains("matroska") ||
+                        contentType.contains("mp4"),
+                    ranged = code == 206 || acceptRanges.contains("bytes")
+                )
+            }
+        }.onFailure { Log.d(TAG, "worker probe failed ${hostOf(url)}: ${it.message}") }.getOrDefault(WorkerProbe())
+        if (workerProbeCache.size > 500) workerProbeCache.clear()
+        workerProbeCache[url] = probe to now
+        probe
+    }
+
     @Volatile
     private var dohDnsInstalled = false
 
@@ -351,14 +425,20 @@ class MoviesMod : MainAPI() {
         private const val GOFILE_WT_SECRET = "12af056dacea0b"
         private const val GOFILE_LANG = "en-US"
         private const val GOFILE_BUCKET_MS = 14_400_000L
-        private const val CHAIN_CONCURRENCY = 16
-        private const val SOURCE_TIMEOUT_MS = 70_000L
-        private const val BATCH_SOURCE_TIMEOUT_MS = 100_000L
-        private const val SID_CHAIN_TIMEOUT_MS = 35_000L
+        private const val CHAIN_CONCURRENCY = 24
+        private const val SOURCE_TIMEOUT_MS = 40_000L
+        private const val BATCH_SOURCE_TIMEOUT_MS = 65_000L
+        private const val SID_CHAIN_TIMEOUT_MS = 30_000L
         private const val CEO_EPISODES_TIMEOUT_MS = 60_000L
-        private const val MODPRO_FETCH_DEADLINE_MS = 22_000L
-        private const val ZFILE_POLL_BUDGET_MS = 50_000L
-        private const val BATCH_ZFILE_POLL_BUDGET_MS = 55_000L
+        private const val MODPRO_FETCH_DEADLINE_MS = 20_000L
+        // zfile generation is only used for download mirrors (worker Original/Zip); watchable
+        // streams (r2.dev + wfile mirrors) are ready in a few seconds, so do not block on it long.
+        private const val ZFILE_POLL_BUDGET_MS = 12_000L
+        private const val BATCH_ZFILE_POLL_BUDGET_MS = 20_000L
+        private const val ZFILE_POLL_FIRST_MS = 800L
+        private const val ZFILE_POLL_NEXT_MS = 1_400L
+        private const val WORKER_PROBE_TTL_MS = 3 * 60 * 1000L
+        private const val WORKER_LIST_CACHE_TTL_MS = 4 * 60 * 1000L
         private const val DRIVE_CONCURRENCY = 10
         private const val MODPRO_CACHE_MAX = 400
         private const val HOST_RESOLVE_OK_TTL_MS = 10 * 60 * 1000L
@@ -2019,23 +2099,77 @@ class MoviesMod : MainAPI() {
         fun hasWorkers(doc: Document): Boolean =
             doc.select("a[href*='workers.dev'], [data-url*='workers.dev']").isNotEmpty()
 
-        suspend fun emitWorkersOne(href: String, referer: String, serverLabel: String, badgeOverride: String? = null) {
-            if (!emitted.add(href)) return
-            // Some ISPs blackhole the entire workers.dev zone in DNS. app.baseClient gets a
-            // DoH fallback (installDohDns) so the player can resolve them; skip only hosts that
-            // neither system DNS nor DoH can resolve (dead/expired mirror hostnames).
-            val host = hostOf(href)
-            if (!isHostResolvable(host)) {
+        fun wfileCandidates(doc: Document, base: String, fallbackLabel: String): List<WorkerCandidate> {
+            val out = mutableListOf<WorkerCandidate>()
+            doc.select("a[href]").forEach { a ->
+                val href = absoluteUrl(base, a.attr("href").trim())
+                if (!href.startsWith("http") || !hostOf(href).contains("workers.dev")) return@forEach
+                val text = cleanServerText(a.text())
+                val label = text.takeIf {
+                    it.isNotBlank() && !it.contains("download", true) && !it.contains("login", true)
+                } ?: fallbackLabel
+                out.add(WorkerCandidate(href, label))
+            }
+            // Some pages expose the direct URL only in data-url attributes.
+            doc.select("[data-url]").forEach { el ->
+                val href = absoluteUrl(base, el.attr("data-url").trim())
+                if (!href.startsWith("http") || !hostOf(href).contains("workers.dev")) return@forEach
+                out.add(WorkerCandidate(href, fallbackLabel))
+            }
+            return out.distinctBy { it.href }
+        }
+
+        fun zfileCandidates(doc: Document, base: String): List<WorkerCandidate> {
+            val out = mutableListOf<WorkerCandidate>()
+            doc.select("a[href]").forEach { a ->
+                val href = absoluteUrl(base, a.attr("href").trim())
+                if (!href.startsWith("http") || !hostOf(href).contains("workers.dev")) return@forEach
+                val text = cleanServerText(a.text())
+                // "Cloud Resume Download (Zip)" is a zipped copy (download only); "Original Download"
+                // is the raw worker file (no Range support, often octet-stream/slow, so the probe
+                // below demotes it to [Download] unless it really is a range-capable video stream).
+                val isZip = text.contains("zip", true) || text.contains("resume", true)
+                val label = if (isZip) "DriveSeed Zip" else "DriveSeed Original"
+                val badge = if (isZip) "ZIP" else linkBadge(href, fileName)
+                out.add(WorkerCandidate(href, label, badge))
+            }
+            doc.select("[data-url]").forEach { el ->
+                val href = absoluteUrl(base, el.attr("data-url").trim())
+                if (!href.startsWith("http") || !hostOf(href).contains("workers.dev")) return@forEach
+                out.add(WorkerCandidate(href, "DriveSeed Original", linkBadge(href, fileName)))
+            }
+            return out.distinctBy { it.href }
+        }
+
+        suspend fun emitCandidate(candidate: WorkerCandidate, referer: String) {
+            if (!emitted.add(candidate.href)) return
+            val host = hostOf(candidate.href)
+            // Some ISPs blackhole the whole workers.dev zone in DNS. app.baseClient gets a DoH
+            // fallback (installDohDns) so the player can resolve them.
+            if (host.endsWith(".workers.dev") && !isHostResolvable(host)) {
                 Log.d(TAG, "skip unresolved worker host $host")
                 return
             }
-            val badge = badgeOverride ?: linkBadge(href, fileName)
-            // Worker mirrors serve the original video file (playable in the player) or an archive.
-            val mode = if (isArchiveBadge(badge)) "Download" else "Watch"
+            val badge = candidate.badgeOverride ?: linkBadge(candidate.href, fileName)
+            // Cloudflare workers.dev wildcard DNS resolves even for dead workers, so an HTTP probe
+            // is required: dead/expired/hanging workers are dropped instead of becoming black-screen
+            // sources in the player.
+            val probe = probeWorker(candidate.href, referer)
+            if (!probe.ok) {
+                Log.d(TAG, "skip dead worker host $host")
+                return
+            }
+            // [Watch] when the probe returns a real binary payload of a video file (video/*,
+            // range-capable, or octet-stream for a known video extension). Archives always stay
+            // [Download] because no player can open a zip/rar/7z.
+            val videoBadge = badge == "MKV" || badge == "MP4" || badge == "WEBM" || badge == "MOV" ||
+                badge == "AVI" || badge == "M3U8 / HLS"
+            val playable = !isArchiveBadge(badge) && probe.ok && (probe.video || probe.ranged || videoBadge)
+            val mode = if (playable) "Watch" else "Download"
             callback(newExtractorLink(
                 source = "MoviesMod",
-                name = buildLinkName(fileName, serverLabel, sizeText, mode, badge),
-                url = href,
+                name = buildLinkName(fileName, candidate.label, sizeText, mode, badge),
+                url = candidate.href,
                 type = ExtractorLinkType.VIDEO
             ) {
                 this.referer = referer
@@ -2045,52 +2179,29 @@ class MoviesMod : MainAPI() {
             found = true
         }
 
-        suspend fun emitWorkersFrom(doc: Document, referer: String, serverLabel: String) {
-            doc.select("a[href]").forEach { a ->
-                val href = absoluteUrl(referer, a.attr("href").trim())
-                if (!href.startsWith("http")) return@forEach
-                if (!hostOf(href).contains("workers.dev")) return@forEach
-                val text = cleanServerText(a.text())
-                val label = text.takeIf {
-                    it.isNotBlank() && !it.contains("download", true) && !it.contains("login", true)
-                } ?: serverLabel
-                emitWorkersOne(href, referer, label, null)
-            }
-            // Some pages expose the direct URL only in data-url attributes.
-            doc.select("[data-url]").forEach { el ->
-                val href = absoluteUrl(referer, el.attr("data-url").trim())
-                if (!href.startsWith("http")) return@forEach
-                if (!hostOf(href).contains("workers.dev")) return@forEach
-                emitWorkersOne(href, referer, serverLabel, null)
+        suspend fun emitCandidates(candidates: List<WorkerCandidate>, referer: String) {
+            if (candidates.isEmpty()) return
+            coroutineScope {
+                candidates.distinctBy { it.href }.map { candidate ->
+                    async { emitCandidate(candidate, referer) }
+                }.awaitAll()
             }
         }
 
-        suspend fun emitZfileWorkers(doc: Document, referer: String): Boolean {
-            var any = false
-            doc.select("a[href]").forEach { a ->
-                val href = absoluteUrl(referer, a.attr("href").trim())
-                if (!href.startsWith("http")) return@forEach
-                if (!hostOf(href).contains("workers.dev")) return@forEach
-                val text = cleanServerText(a.text())
-                // "Cloud Resume Download (Zip)" is a zipped copy (download only); "Original Download"
-                // is the actual video file, which the player can stream directly from the worker.
-                val isZip = text.contains("zip", true) || text.contains("resume", true)
-                val badge = if (isZip) "ZIP" else linkBadge(href, fileName)
-                val label = if (isZip) "DriveSeed Zip" else "DriveSeed Original"
-                emitWorkersOne(href, referer, label, badge)
-                any = true
-            }
-            doc.select("[data-url]").forEach { el ->
-                val href = absoluteUrl(referer, el.attr("data-url").trim())
-                if (!href.startsWith("http")) return@forEach
-                if (!hostOf(href).contains("workers.dev")) return@forEach
-                emitWorkersOne(href, referer, "DriveSeed Original", null)
-                any = true
-            }
-            return any
+        fun cachedWorkers(key: String): CachedWorkers? {
+            val saved = workerListCache[key] ?: return null
+            if (System.currentTimeMillis() - saved.savedAt >= WORKER_LIST_CACHE_TTL_MS) return null
+            return saved
         }
 
-        // Direct "Cloud Download" (r2.dev) links are download mirrors: tag them as [Download].
+        fun cacheWorkers(key: String, candidates: List<WorkerCandidate>, referer: String) {
+            if (candidates.isEmpty()) return
+            if (workerListCache.size > 300) workerListCache.clear()
+            workerListCache[key] = CachedWorkers(candidates, referer, System.currentTimeMillis())
+        }
+
+        // Direct "Cloud Download" (r2.dev) links are progressive video streams (206 + video/*),
+        // which the player plays reliably, so they are [Watch]. Archive payloads stay [Download].
         fileDoc.select("a[href]").forEach { a ->
             val href = absoluteUrl(fileUrl, a.attr("href").trim())
             if (!href.startsWith("http")) return@forEach
@@ -2098,11 +2209,12 @@ class MoviesMod : MainAPI() {
             if (!(host.endsWith(".r2.dev") || host.contains("r2.cloudflarestorage.com"))) return@forEach
             if (!emitted.add(href)) return@forEach
             val badge = linkBadge(href, fileName)
+            val mode = if (isArchiveBadge(badge)) "Download" else "Watch"
             callback(newExtractorLink(
                 source = "MoviesMod",
-                name = buildLinkName(fileName, "DriveSeed Cloud", sizeText, "Download", badge),
+                name = buildLinkName(fileName, "DriveSeed Cloud", sizeText, mode, badge),
                 url = href,
-                type = ExtractorLinkType.VIDEO
+                type = if (badge == "M3U8 / HLS") ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             ) {
                 this.referer = fileUrl
                 this.quality = quality
@@ -2135,7 +2247,7 @@ class MoviesMod : MainAPI() {
         }
 
         // Worker links exposed directly on the /file/ page (if any)
-        emitWorkersFrom(fileDoc, fileUrl, "DriveSeed Worker")
+        emitCandidates(wfileCandidates(fileDoc, fileUrl, "DriveSeed Worker"), fileUrl)
 
         val wfileEntries = linkedMapOf<String, String>()
         val zfileUrls = linkedSetOf<String>()
@@ -2170,6 +2282,11 @@ class MoviesMod : MainAPI() {
         coroutineScope {
             val wfileJobs = wfileEntries.map { (wUrl, label) ->
                 async {
+                    val wKey = "w:$wUrl"
+                    cachedWorkers(wKey)?.let { saved ->
+                        emitCandidates(saved.candidates, saved.referer)
+                        return@async
+                    }
                     val subRes = drivePermits.withPermit {
                         runCatching {
                             app.get(wUrl, headers = baseHeaders(), referer = fileUrl, timeout = 14)
@@ -2225,11 +2342,20 @@ class MoviesMod : MainAPI() {
                             }
                         }
                     }
-                    if (workersReady) emitWorkersFrom(subDoc, subFinalUrl, label)
+                    if (workersReady) {
+                        val cands = wfileCandidates(subDoc, subFinalUrl, label)
+                        cacheWorkers(wKey, cands, subFinalUrl)
+                        emitCandidates(cands, subFinalUrl)
+                    }
                 }
             }
             val zfileJobs = zfileUrls.map { zUrl ->
                 async {
+                    val zKey = "z:$zUrl"
+                    cachedWorkers(zKey)?.let { saved ->
+                        emitCandidates(saved.candidates, saved.referer)
+                        return@async
+                    }
                     val subRes = drivePermits.withPermit {
                         runCatching {
                             app.get(zUrl, headers = baseHeaders(), referer = fileUrl, timeout = 14)
@@ -2238,7 +2364,10 @@ class MoviesMod : MainAPI() {
                     if (subRes.code !in 200..299) return@async
                     val subDoc = subRes.document
                     if (hasWorkers(subDoc)) {
-                        emitZfileWorkers(subDoc, subRes.url.ifBlank { zUrl })
+                        val zBase = subRes.url.ifBlank { zUrl }
+                        val cands = zfileCandidates(subDoc, zBase)
+                        cacheWorkers(zKey, cands, zBase)
+                        emitCandidates(cands, zBase)
                         return@async
                     }
                     // Old /zfile/ pages show a "Generate Cloud Link" button that POSTs action=cloud
@@ -2279,10 +2408,10 @@ class MoviesMod : MainAPI() {
                     if (!posted && !preparing) return@async
                     val started = System.currentTimeMillis()
                     val deadline = started + pollBudgetMs
-                    var waitMs = 1500L
+                    var waitMs = ZFILE_POLL_FIRST_MS
                     while (System.currentTimeMillis() < deadline) {
                         delay(waitMs)
-                        waitMs = 2500L
+                        waitMs = ZFILE_POLL_NEXT_MS
                         val poll = drivePermits.withPermit {
                             runCatching {
                                 app.get(
@@ -2296,7 +2425,10 @@ class MoviesMod : MainAPI() {
                         if (poll.code !in 200..299) continue
                         val pollDoc = poll.document
                         if (hasWorkers(pollDoc)) {
-                            emitZfileWorkers(pollDoc, poll.url.ifBlank { zUrl })
+                            val zBase = poll.url.ifBlank { zUrl }
+                            val cands = zfileCandidates(pollDoc, zBase)
+                            cacheWorkers(zKey, cands, zBase)
+                            emitCandidates(cands, zBase)
                             break
                         }
                         // The Preparing page always contains a hidden "Failed to generate" template
@@ -2342,12 +2474,10 @@ class MoviesMod : MainAPI() {
             val blockPage = semaphore.withPermit { fetchModproPage(startUrl) } ?: return false
             val parsed = runCatching { parseModproEpisodes(blockPage) }.getOrNull() ?: return false
             val anchors = if (source.targetEpisode == 0) {
-                // Batch/Zip pages repeat the same ZIP files under "Fast Server 1/2 (G-Drive)";
-                // when a real "All Episodes Batch" anchor exists it already lists every file.
-                val mainBatch = parsed.batches.filter {
-                    it.label.contains("batch", true) || it.label.contains("all episode", true)
-                }
-                if (mainBatch.isNotEmpty()) mainBatch else parsed.batches
+                // All-Episodes (ZIP batch): every batch anchor is used (All Episodes Batch plus
+                // Fast Server / G-Drive mirrors) so no download mirror is missed; duplicates are
+                // removed by urlKey after resolving the chains below.
+                parsed.batches
             } else {
                 parsed.episodes[source.targetEpisode].orEmpty()
             }
@@ -2383,38 +2513,60 @@ class MoviesMod : MainAPI() {
             pageTitle.contains("جميع الحلقات")
         val pollBudgetMs = if (isBatchSource) BATCH_ZFILE_POLL_BUDGET_MS else ZFILE_POLL_BUDGET_MS
 
-        // Resolve and collect each sid chain independently so a slow chain never delays the others.
+        // Phase 1: resolve every sid chain in parallel (one translate hop + redirect each).
+        val resolvedTargets = coroutineScope {
+            sidLinks.map { sid ->
+                async {
+                    semaphore.withPermit {
+                        runCatching { resolveSidPage(sid) }
+                            .onFailure { Log.e(TAG, "sid chain failed $sid: ${it.message}") }
+                            .getOrNull()
+                    }
+                }
+            }.awaitAll().filterNotNull()
+        }
+        // Phase 2: group targets. A /list/ page already covers every /file/<id> it lists, so those
+        // /file/ targets (and Fast Server / G-Drive mirrors that resolve to the same /file/<id>)
+        // are skipped instead of being fetched and zfile-polled twice.
         val listFileKeys = ConcurrentHashMap.newKeySet<String>()
+        val listTargets = LinkedHashMap<String, ResolvedDrivePage>()
+        val fileTargets = LinkedHashMap<String, String>()
+        for (target in resolvedTargets) {
+            val key = urlKey(target.url)
+            val path = runCatching { URI(target.url).path.orEmpty() }.getOrDefault("")
+            if (path.startsWith("/list/")) {
+                listTargets.putIfAbsent(key, target)
+                target.page.document.select("a[href]").forEach { a ->
+                    val abs = absoluteUrl(target.url, a.attr("href").trim())
+                    if (!isDriveTargetUrl(abs)) return@forEach
+                    val ap = runCatching { URI(abs).path.orEmpty() }.getOrDefault("")
+                    if (ap.startsWith("/file/")) listFileKeys.add(urlKey(abs))
+                }
+            } else if (path.startsWith("/file/")) {
+                fileTargets.putIfAbsent(key, target.url)
+            }
+        }
+        for (fileUrl in directFiles) {
+            val key = urlKey(fileUrl)
+            if (key !in listFileKeys) fileTargets.putIfAbsent(key, fileUrl)
+        }
+        val extraFileUrls = fileTargets.filterKeys { it !in listFileKeys }.values.toList()
+        if (listTargets.isEmpty() && extraFileUrls.isEmpty()) return false
+        // Phase 3: collect drive pages once per unique target.
         val collectResults = coroutineScope {
             val jobs = mutableListOf<Deferred<Boolean>>()
-            for (sid in sidLinks) {
+            for (target in listTargets.values) {
                 jobs += async {
                     semaphore.withPermit {
-                        val target = runCatching { resolveSidPage(sid) }
-                            .onFailure { Log.e(TAG, "sid chain failed $sid: ${it.message}") }
-                            .getOrNull() ?: return@withPermit false
-                        val path = runCatching { URI(target.url).path.orEmpty() }.getOrDefault("")
-                        if (path.startsWith("/list/")) {
-                            // A /list/ batch page already contains every /file/<id> it covers.
-                            target.page.document.select("a[href]").forEach { a ->
-                                val abs = absoluteUrl(target.url, a.attr("href").trim())
-                                if (!isDriveTargetUrl(abs)) return@forEach
-                                val ap = runCatching { URI(abs).path.orEmpty() }.getOrDefault("")
-                                if (ap.startsWith("/file/")) listFileKeys.add(urlKey(abs))
-                            }
-                        } else if (path.startsWith("/file/") && urlKey(target.url) in listFileKeys) {
-                            return@withPermit false
-                        }
                         runCatching {
                             collectDriveLinks(target.url, target.page.document, source, pageTitle, callback, emitted, pollBudgetMs)
                         }.onFailure { Log.e(TAG, "driveseed collect failed ${target.url}: ${it.message}") }.getOrDefault(false)
                     }
                 }
             }
-            for (fileUrl in directFiles) {
+            for (fileUrl in extraFileUrls) {
                 jobs += async {
                     semaphore.withPermit {
-                        if (urlKey(fileUrl) in listFileKeys) return@withPermit false
                         val res = runCatching {
                             app.get(fileUrl, headers = baseHeaders(), referer = "$DRIVESEED_URL/", timeout = 10)
                         }.getOrNull()
@@ -2742,9 +2894,10 @@ class MoviesMod : MainAPI() {
         val rawBadge = linkBadge(url, fileName)
         val badge = if (isDownloader && rawBadge == "M3U8 / HLS") "VIDEO" else rawBadge
         val host = hostOf(url)
-        // r2.dev / G-Drive / pixeldrain / GoFile are download mirrors (even when the bytes are a video).
-        val downloadOnlyHost = host.endsWith(".r2.dev") || host.contains("r2.cloudflarestorage.com") ||
-            host.contains("drive.google.com") || host.contains("drive.usercontent.google.com") ||
+        // G-Drive / pixeldrain / GoFile are download pages rather than playable video streams.
+        // r2.dev (DriveSeed Cloud) serves 206 video/* progressive streams and plays in ExoPlayer,
+        // so it stays [Watch] when the file is a video and [Download] only for archives.
+        val downloadOnlyHost = host.contains("drive.google.com") || host.contains("drive.usercontent.google.com") ||
             host.contains("docs.google.com") || host.contains("pixeldrain") || host.contains("gofile.io")
         // [Watch] is only for links the player can actually open: HLS manifests and progressive video files.
         val watchable = !isDownloader && !isArchiveBadge(badge) && !downloadOnlyHost &&
