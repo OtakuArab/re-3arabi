@@ -50,6 +50,7 @@ import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
 import java.net.InetAddress
 import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.security.MessageDigest
@@ -118,7 +119,10 @@ class MoviesMod : MainAPI() {
         val url: String = "",
         val label: String = "",
         val button: String = "",
-        val flow: String = ""
+        val flow: String = "",
+        // For "ceo-ref" flows this is the episodes.modpro.blog archive page URL to fetch lazily,
+        // and targetEpisode selects which anchors to use (0 = All Episodes Batch, N = Episode N).
+        val targetEpisode: Int = -1
     )
 
     data class LoadData(
@@ -142,8 +146,8 @@ class MoviesMod : MainAPI() {
     )
 
     private data class CeoParsedPage(
-        val batch: CeoEpisodeAnchor? = null,
-        val episodes: List<CeoEpisodeAnchor> = emptyList()
+        val batches: List<CeoEpisodeAnchor> = emptyList(),
+        val episodes: Map<Int, List<CeoEpisodeAnchor>> = emptyMap()
     )
 
     private data class CeoBlock(
@@ -155,9 +159,16 @@ class MoviesMod : MainAPI() {
     )
 
     private val modproCache = ConcurrentHashMap<String, Pair<FetchedPage, Long>>()
+    @Volatile
+    private var modproDirectCooldownUntil = 0L
+    @Volatile
+    private var modproTranslateCooldownUntil = 0L
     private val dnsFallbackHosts = ConcurrentHashMap.newKeySet<String>()
     private val hostResolvableCache = ConcurrentHashMap<String, Pair<Boolean, Long>>()
     private val sidCache = ConcurrentHashMap<String, Pair<ResolvedDrivePage, Long>>()
+    // Driveseed throttles/hangs when hammered (a batch pack recursively touches dozens of /file/
+    // pages plus their /wfile/ and /zfile/ endpoints), so bound all driveseed requests globally.
+    private val drivePermits = Semaphore(DRIVE_CONCURRENCY)
 
     private data class ResolvedDrivePage(
         val url: String,
@@ -341,9 +352,15 @@ class MoviesMod : MainAPI() {
         private const val GOFILE_LANG = "en-US"
         private const val GOFILE_BUCKET_MS = 14_400_000L
         private const val CHAIN_CONCURRENCY = 16
-        private const val SOURCE_TIMEOUT_MS = 25_000L
-        private const val BATCH_SOURCE_TIMEOUT_MS = 50_000L
-        private const val SID_CHAIN_TIMEOUT_MS = 20_000L
+        private const val SOURCE_TIMEOUT_MS = 70_000L
+        private const val BATCH_SOURCE_TIMEOUT_MS = 100_000L
+        private const val SID_CHAIN_TIMEOUT_MS = 35_000L
+        private const val CEO_EPISODES_TIMEOUT_MS = 60_000L
+        private const val MODPRO_FETCH_DEADLINE_MS = 22_000L
+        private const val ZFILE_POLL_BUDGET_MS = 50_000L
+        private const val BATCH_ZFILE_POLL_BUDGET_MS = 55_000L
+        private const val DRIVE_CONCURRENCY = 10
+        private const val MODPRO_CACHE_MAX = 400
         private const val HOST_RESOLVE_OK_TTL_MS = 10 * 60 * 1000L
         private const val HOST_RESOLVE_FAIL_TTL_MS = 60 * 1000L
         private const val SID_CACHE_MS = 10 * 60 * 1000L
@@ -393,6 +410,7 @@ class MoviesMod : MainAPI() {
         private val SPACES_REGEX = Regex("""\s+""")
         private val SIZE_REGEX = Regex("""(?i)(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|B)\b""")
         private val ARCHIVE_REGEX = Regex("""\.(?:zip|rar|7z)(?:\?|$)""", RegexOption.IGNORE_CASE)
+        private val ARCHIVE_NAME_REGEX = Regex("""\.(zip|rar|7z)(?=$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
         private val SEARCH_TOKEN_REGEX = Regex("""[\p{L}\p{N}]+""")
         private val YEAR_WORD_REGEX = Regex("""^(?:19|20)\d{2}$""")
         private val SEARCH_STOP_WORDS = setOf(
@@ -1093,16 +1111,19 @@ class MoviesMod : MainAPI() {
     }
 
     // Parses an episodes.modpro.blog/archives/NNN page: hidden per-episode links live in h3 anchors
-    // ("Episode 1", "Episode 2", ...) while the top "All Episodes Batch" link is the season pack.
+    // ("Episode 1", "Episode 2", ...) while unreachable episode pages carry "All Episodes Batch"
+    // (and, on Batch/Zip pages, "Fast Server 1/2 (G-Drive)" mirrors) anchors.
+    // A page can list several servers for the same episode, so every anchor is kept.
     private fun parseModproEpisodes(page: FetchedPage): CeoParsedPage {
         val doc = page.document
         val base = page.url.ifBlank { "$CEO_URL/" }
-        var batch: CeoEpisodeAnchor? = null
-        val episodes = linkedMapOf<Int, CeoEpisodeAnchor>()
+        val batches = mutableListOf<CeoEpisodeAnchor>()
+        val episodes = linkedMapOf<Int, MutableList<CeoEpisodeAnchor>>()
+        val seen = mutableSetOf<String>()
         for (a in doc.select("a[href]")) {
             val href = a.attr("href").trim()
             if (href.isBlank() || href.startsWith("#")) continue
-            val abs = absoluteUrl(base, href)
+            val abs = absoluteUrl(base, unwrapTranslateUrl(href))
             if (!abs.startsWith("http") || !abs.contains("sid=", true)) continue
             if (!hostOf(abs).contains("thenaukriadda")) continue
             if (a.parents().any { it.hasClass("alert-danger") }) continue
@@ -1111,15 +1132,42 @@ class MoviesMod : MainAPI() {
                 .firstOrNull { it.tagName().lowercase() in listOf("h2", "h3", "h4") }
                 ?.let { SPACES_REGEX.replace(it.text().trim(), " ") }.orEmpty()
             val text = ownText.ifBlank { headingText }
-            val epNum = EPISODE_LABEL_REGEX.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (text.contains("comment", true)) continue
+            if (!seen.add(abs)) continue
+            val epNum = EPISODE_LABEL_REGEX.find(ownText)?.groupValues?.getOrNull(1)?.toIntOrNull()
                 ?: EPISODE_LABEL_REGEX.find(headingText)?.groupValues?.getOrNull(1)?.toIntOrNull()
             if (epNum != null && epNum > 0) {
-                episodes.putIfAbsent(epNum, CeoEpisodeAnchor(epNum, text.ifBlank { "Episode $epNum" }, abs))
-            } else if (batch == null && (text.contains("batch", true) || text.contains("all episode", true))) {
-                batch = CeoEpisodeAnchor(0, text.ifBlank { "Batch" }, abs)
+                episodes.getOrPut(epNum) { mutableListOf() }
+                    .add(CeoEpisodeAnchor(epNum, text.ifBlank { "Episode $epNum" }, abs))
+            } else {
+                batches.add(CeoEpisodeAnchor(0, text.ifBlank { "Batch" }, abs))
             }
         }
-        return CeoParsedPage(batch, episodes.values.sortedBy { it.episode })
+        return CeoParsedPage(
+            batches = batches.distinctBy { it.url },
+            episodes = episodes.mapValues { (_, list) -> list.distinctBy { it.url } }
+        )
+    }
+
+    // Loads one representative archive page of a season just to discover the episode numbers.
+    private suspend fun discoverSeasonPage(seasonBlocks: List<CeoBlock>): CeoParsedPage? {
+        val episodeRefs = seasonBlocks.filter { it.kind == "episode" }
+        var fallback: CeoParsedPage? = null
+        if (episodeRefs.isNotEmpty()) {
+            for (ref in episodeRefs) {
+                val page = runCatching { fetchModproPage(ref.url) }.getOrNull() ?: continue
+                val parsed = runCatching { parseModproEpisodes(page) }.getOrNull() ?: continue
+                if (parsed.episodes.isNotEmpty()) return parsed
+                if (fallback == null && parsed.batches.isNotEmpty()) fallback = parsed
+            }
+            if (fallback != null) return fallback
+        }
+        for (ref in seasonBlocks.filter { it.kind != "episode" }) {
+            val page = runCatching { fetchModproPage(ref.url) }.getOrNull() ?: continue
+            val parsed = runCatching { parseModproEpisodes(page) }.getOrNull() ?: continue
+            if (parsed.episodes.isNotEmpty() || parsed.batches.isNotEmpty()) return parsed
+        }
+        return null
     }
 
     private suspend fun buildCeoEpisodes(
@@ -1131,48 +1179,57 @@ class MoviesMod : MainAPI() {
     ): List<Episode> {
         if (episodeBlocks.isEmpty() && batchBlocks.isEmpty()) return emptyList()
 
-        // Every quality/season block (and every Batch/Zip block) points to its own episodes.modpro.blog
-        // page that lists the individual Episode N / All Episodes Batch sid links. Fetch them all in
-        // parallel and merge every quality/server variant per episode.
-        val allBlocks = episodeBlocks + batchBlocks
-        val fetched = coroutineScope {
+        // episodes.modpro.blog rate-limits bursts (~5 requests/10s per IP), and a 38-season page
+        // has 145 quality/batch blocks. So at load time fetch only ONE reference page per season to
+        // learn the episode list; every quality/batch page stays a lazily-resolved "ceo-ref" source
+        // that is fetched only when that episode is actually opened.
+        val blocksBySeason = (episodeBlocks + batchBlocks).groupBy { it.season ?: 1 }
+        val discovered = coroutineScope {
             val semaphore = Semaphore(12)
-            allBlocks.map { block ->
+            blocksBySeason.entries.map { (season, seasonBlocks) ->
                 async {
-                    semaphore.withPermit {
-                        block to runCatching { fetchModproPage(block.url) }.getOrNull()
-                    }
+                    semaphore.withPermit { season to discoverSeasonPage(seasonBlocks) }
                 }
-            }.awaitAll()
+            }.awaitAll().toMap()
         }
 
         val bySeason = java.util.TreeMap<Int, java.util.TreeMap<Int, MutableList<LinkSource>>>()
-        for ((block, page) in fetched) {
-            if (page == null) continue
-            val parsed = runCatching { parseModproEpisodes(page) }.getOrNull() ?: continue
-            if (parsed.episodes.isEmpty() && parsed.batch == null) continue
-            val season = block.season ?: 1
+        for ((season, seasonBlocks) in blocksBySeason) {
+            val parsed = discovered[season] ?: continue
+            val seasonEpisodes = seasonBlocks.filter { it.kind == "episode" }
+            val seasonBatches = seasonBlocks.filter { it.kind != "episode" }
             val seasonMap = bySeason.getOrPut(season) { java.util.TreeMap() }
-            // "All Episodes Batch" is the full-season pack, so expose it as episode 0 before E01.
-            parsed.batch?.let { anchor ->
-                val batchSource = LinkSource(
-                    url = anchor.url,
-                    label = block.label,
-                    button = anchor.label,
-                    flow = "ceo"
-                )
-                val batchList = seasonMap.getOrPut(0) { mutableListOf() }
-                if (batchList.none { urlKey(it.url) == urlKey(anchor.url) }) batchList.add(batchSource)
+
+            val episodeNumbers = parsed.episodes.keys.filter { it > 0 }.sorted()
+            for (epNum in episodeNumbers) {
+                val list = seasonMap.getOrPut(epNum) { mutableListOf() }
+                for (block in seasonEpisodes) {
+                    list.add(
+                        LinkSource(
+                            url = block.url,
+                            label = block.label,
+                            button = "Episode $epNum",
+                            flow = "ceo-ref",
+                            targetEpisode = epNum
+                        )
+                    )
+                }
             }
-            for (anchor in parsed.episodes) {
-                val source = LinkSource(
-                    url = anchor.url,
-                    label = block.label,
-                    button = anchor.label,
-                    flow = "ceo"
-                )
-                val list = seasonMap.getOrPut(anchor.episode) { mutableListOf() }
-                if (list.none { urlKey(it.url) == urlKey(anchor.url) }) list.add(source)
+            // "All Episodes Batch" is the full-season pack, so expose it as episode 0 before E01.
+            // Include both the Batch/Zip blocks (ZIP pack) and the episode blocks' batch anchors (MKV pack).
+            if (parsed.batches.isNotEmpty() || seasonBatches.isNotEmpty()) {
+                val batchList = seasonMap.getOrPut(0) { mutableListOf() }
+                for (block in seasonBlocks) {
+                    batchList.add(
+                        LinkSource(
+                            url = block.url,
+                            label = block.label,
+                            button = "All Episodes Batch",
+                            flow = "ceo-ref",
+                            targetEpisode = 0
+                        )
+                    )
+                }
             }
         }
 
@@ -1181,7 +1238,7 @@ class MoviesMod : MainAPI() {
             val season = seasonEntry.key
             for (epEntry in seasonEntry.value.entries) {
                 val epNum = epEntry.key
-                val unique = epEntry.value.distinctBy { urlKey(it.url) }
+                val unique = epEntry.value.distinctBy { "${it.url}|${it.targetEpisode}" }
                 if (unique.isEmpty()) continue
                 val epName = if (epNum == 0) "جميع الحلقات" else "Episode $epNum"
                 val data = LoadData(pageUrl, "$seriesTitle · $epName", unique).toJson()
@@ -1228,7 +1285,7 @@ class MoviesMod : MainAPI() {
             val seriesTitle = title.replace(
                 Regex("""(?i)\s*\(\s*season\s*[\d\s\-–&,]+\s*\)\s*$"""), ""
             ).trim().ifBlank { title }
-            val episodes = withTimeoutOrNull(45_000) {
+            val episodes = withTimeoutOrNull(CEO_EPISODES_TIMEOUT_MS) {
                 runCatching {
                     buildCeoEpisodes(url, seriesTitle, episodeBlocks, batchBlocks, poster)
                 }.onFailure { Log.e(TAG, "ceo episodes failed for $url: ${it.message}") }.getOrDefault(emptyList())
@@ -1339,7 +1396,7 @@ class MoviesMod : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val loadData = runCatching { parseJson<LoadData>(data) }.getOrNull() ?: return false
-        val sources = loadData.sources.distinctBy { it.url }
+        val sources = loadData.sources.distinctBy { "${it.url}|${it.targetEpisode}" }
         if (sources.isEmpty()) return false
         installDohDns()
         val emitted = ConcurrentHashMap.newKeySet<String>()
@@ -1349,7 +1406,11 @@ class MoviesMod : MainAPI() {
         val results = coroutineScope {
             sources.map { source ->
                 async {
-                    val timeoutMs = if (loadData.title.contains("جميع الحلقات") || source.button.contains("batch", true)) {
+                    val timeoutMs = if (
+                        loadData.title.contains("جميع الحلقات") ||
+                        source.button.contains("batch", true) ||
+                        source.targetEpisode == 0
+                    ) {
                         BATCH_SOURCE_TIMEOUT_MS
                     } else {
                         SOURCE_TIMEOUT_MS
@@ -1358,6 +1419,8 @@ class MoviesMod : MainAPI() {
                         withTimeoutOrNull(timeoutMs) {
                             when {
                                 source.flow == "mmdl" -> processMmdlSource(source, loadData.title, collect, semaphore, emitted)
+                                source.flow == "ceo" || source.flow == "ceo-ref" ->
+                                    processCeoSource(source, loadData.title, collect, semaphore, emitted)
                                 isLegacyFlowSource(source) -> processSource(source, collect)
                                 else -> processCeoSource(source, loadData.title, collect, semaphore, emitted)
                             }
@@ -1372,6 +1435,7 @@ class MoviesMod : MainAPI() {
         val sortedLinks = collected.toList().sortedWith(
             compareBy<ExtractorLink> { isArchiveExtractorLink(it) }
                 .thenByDescending { it.quality }
+                .thenBy { it.name }
         )
         sortedLinks.forEach { callback(it) }
         return results.any { it } || sortedLinks.isNotEmpty()
@@ -1386,7 +1450,7 @@ class MoviesMod : MainAPI() {
 
     private fun isLegacyFlowSource(source: LinkSource): Boolean {
         if (source.flow == "legacy") return true
-        if (source.flow == "ceo" || source.flow == "mmdl") return false
+        if (source.flow == "ceo" || source.flow == "ceo-ref" || source.flow == "mmdl") return false
         val host = hostOf(source.url)
         return !(host.contains("modpro.blog") || host.contains("thenaukriadda") ||
             host.contains("driveseed") || host.contains("modrefer"))
@@ -1429,14 +1493,16 @@ class MoviesMod : MainAPI() {
                 else -> null
             } ?: continue
             if (!emitted.add(target)) continue
-            val badge = linkBadge(target, qh.ifBlank { pageTitle })
-            val mode = "Watch"
+            val isDownloader = isVideoDownloaderLink(target, goUrl)
+            val rawBadge = linkBadge(target, qh.ifBlank { h1 })
+            val badge = if (isDownloader && rawBadge == "M3U8 / HLS") "VIDEO" else rawBadge
+            val mode = if (isDownloader || isArchiveBadge(badge)) "Download" else "Watch"
             val titleLabel = listOf(h1.ifBlank { pageTitle }, size).filter { it.isNotBlank() }.joinToString(" · ")
             callback(newExtractorLink(
                 source = "MoviesMod",
-                name = "$titleLabel · [$mode] · [$badge] · ${sourceTag(false)}",
+                name = "$titleLabel · [$mode] · [$badge]",
                 url = target,
-                type = if (badge == "M3U8 / HLS") ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                type = if (badge == "M3U8 / HLS" && mode == "Watch") ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             ) {
                 this.referer = goUrl
                 this.quality = quality
@@ -1518,12 +1584,65 @@ class MoviesMod : MainAPI() {
             if (now - savedAt < MODPRO_CACHE_MS) return page
         }
         val page = fetchModproPageNetwork(url) ?: return null
-        if (modproCache.size > 150) modproCache.clear()
+        if (modproCache.size > MODPRO_CACHE_MAX) modproCache.clear()
         modproCache[url] = page to now
         return page
     }
 
-    private suspend fun fetchWithModproClient(url: String): String? = withContext(Dispatchers.IO) {
+    private fun translateGoogUrl(url: String): String? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+        val path = uri.path.orEmpty()
+        val query = uri.query.orEmpty()
+        val proxyHost = host.replace('.', '-')
+        val sb = StringBuilder("https://$proxyHost.translate.goog$path")
+        sb.append('?')
+        if (query.isNotBlank()) sb.append(query).append('&')
+        sb.append("_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en")
+        return sb.toString()
+    }
+
+    // Links on translate.goog pages are rewritten to translate.google.com/website?...&u=<encoded>;
+    // decode the real upstream URL so sid/episode parsing sees the same links as the direct page.
+    private fun unwrapTranslateUrl(raw: String): String {
+        val url = raw.trim()
+        if (!url.contains("translate.google.com/website", true)) return url
+        val query = url.substringAfter('?', "")
+        for (part in query.split('&')) {
+            val idx = part.indexOf('=')
+            if (idx <= 0) continue
+            if (part.substring(0, idx) != "u") continue
+            val value = part.substring(idx + 1)
+            // Keep literal '+' characters (sid tokens are URL-safe base64) instead of turning them into spaces.
+            val decoded = runCatching { URLDecoder.decode(value.replace("+", "%2B"), "UTF-8") }.getOrNull()
+            if (!decoded.isNullOrBlank() && decoded.startsWith("http")) return decoded
+        }
+        return url
+    }
+
+    private fun noteModproRateLimit(retryAfter: String?, translate: Boolean) {
+        val secs = retryAfter?.trim()?.toLongOrNull()?.takeIf { it > 0L } ?: 10L
+        val waitMs = secs.coerceIn(1L, 12L) * 1000L + 250L
+        val until = System.currentTimeMillis() + waitMs
+        if (translate) {
+            if (until > modproTranslateCooldownUntil) modproTranslateCooldownUntil = until
+        } else {
+            if (until > modproDirectCooldownUntil) modproDirectCooldownUntil = until
+        }
+    }
+
+    private data class ModproFetchResult(
+        val page: FetchedPage? = null,
+        val fatal: Boolean = false
+    )
+
+    private data class ModproRawResponse(
+        val code: Int,
+        val body: String?,
+        val retryAfter: String?
+    )
+
+    private suspend fun fetchModproClientRaw(url: String): ModproRawResponse? = withContext(Dispatchers.IO) {
         runCatching {
             val request = Request.Builder()
                 .url(url)
@@ -1533,60 +1652,112 @@ class MoviesMod : MainAPI() {
                 .header("Referer", "$CEO_URL/")
                 .build()
             modproClient.newCall(request).execute().use { response ->
-                if (response.code in 200..299) response.body?.string() else null
+                ModproRawResponse(
+                    code = response.code,
+                    body = if (response.code in 200..299) response.body?.string() else null,
+                    retryAfter = response.header("Retry-After")
+                )
             }
         }.onFailure { Log.e(TAG, "modpro client failed $url: ${it.message}") }.getOrNull()
     }
 
-    private suspend fun fetchModproPageNetwork(url: String): FetchedPage? {
-        val host = hostOf(url)
-        // 1) Normal NiceHttp request (works for episodes.modpro.blog and most mirrors).
-        //    links.modpro.blog (and any modpro host already seen failing system DNS) is known to
-        //    stall on broken ISP resolvers, so skip NiceHttp and go straight to modproClient.
-        val skipNiceHttp = host.endsWith("modpro.blog") &&
-            (host.startsWith("links.") || host in dnsFallbackHosts)
+    private suspend fun tryModproDirect(url: String, skipNiceHttp: Boolean): ModproFetchResult {
+        if (System.currentTimeMillis() < modproDirectCooldownUntil) return ModproFetchResult()
         if (!skipNiceHttp) {
-            val direct = runCatching {
-                app.get(url, headers = baseHeaders(), referer = "$CEO_URL/", timeout = 15)
+            val res = runCatching {
+                app.get(url, headers = baseHeaders(), referer = "$CEO_URL/", timeout = 10)
             }.getOrNull()
-            if (direct != null && direct.code in 200..299) {
-                val doc = runCatching { direct.document }.getOrNull()
-                if (doc != null && !isCloudflareChallenge(doc)) {
-                    return FetchedPage(url = direct.url.ifBlank { url }, text = direct.text)
+            if (res != null) {
+                if (res.code == 429) {
+                    noteModproRateLimit(res.headers["retry-after"], translate = false)
+                    return ModproFetchResult()
+                }
+                if (res.code == 404 || res.code == 410) return ModproFetchResult(fatal = true)
+                if (res.code in 200..299) {
+                    val doc = runCatching { res.document }.getOrNull()
+                    if (doc != null && !isCloudflareChallenge(doc)) {
+                        return ModproFetchResult(page = FetchedPage(url = res.url.ifBlank { url }, text = res.text))
+                    }
                 }
             }
         }
-        // 2) Dedicated OkHttp client with a DNS fallback for links.modpro.blog
-        //    (some ISP resolvers fail to resolve that subdomain while the zone resolves fine).
-        val clientHtml = fetchWithModproClient(url)
-        if (!clientHtml.isNullOrBlank()) {
-            val doc = runCatching { Jsoup.parse(clientHtml, url) }.getOrNull()
+        // Dedicated client: needed for links.modpro.blog when the ISP resolver drops that subdomain.
+        val raw = fetchModproClientRaw(url) ?: return ModproFetchResult()
+        if (raw.code == 429) {
+            noteModproRateLimit(raw.retryAfter, translate = false)
+            return ModproFetchResult()
+        }
+        if (raw.code == 404 || raw.code == 410) return ModproFetchResult(fatal = true)
+        val body = raw.body
+        if (raw.code in 200..299 && !body.isNullOrBlank()) {
+            val doc = runCatching { Jsoup.parse(body, url) }.getOrNull()
             if (doc != null && !isCloudflareChallenge(doc)) {
-                return FetchedPage(url = url, text = clientHtml)
+                return ModproFetchResult(page = FetchedPage(url = url, text = body))
             }
         }
-        // 3) r.jina.ai last resort (one bounded attempt; retrying doubled the latency).
-        val jinaText = runCatching {
-            withTimeoutOrNull(10_000) {
-                app.get(
-                    JINA_URL + url,
-                    headers = baseHeaders() + mapOf(
-                        "X-Return-Format" to "html",
-                        "Accept" to "text/html"
-                    ),
-                    timeout = 9
-                )
-            }
-        }.getOrNull()?.takeIf { it.code in 200..299 && it.text.isNotBlank() }?.text
-        if (!jinaText.isNullOrBlank() &&
-            (jinaText.contains("sid=", true) || jinaText.contains("thenaukriadda", true) || jinaText.contains("entry-content", true))
-        ) {
-            val doc = runCatching { Jsoup.parse(jinaText, url) }.getOrNull()
-            if (doc != null && !isCloudflareChallenge(doc)) {
-                return FetchedPage(url = url, text = jinaText)
-            }
+        return ModproFetchResult()
+    }
+
+    private suspend fun tryModproTranslate(url: String): ModproFetchResult {
+        if (System.currentTimeMillis() < modproTranslateCooldownUntil) return ModproFetchResult()
+        val proxyUrl = translateGoogUrl(url) ?: return ModproFetchResult()
+        val res = runCatching {
+            app.get(
+                proxyUrl,
+                headers = baseHeaders() + mapOf(
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                ),
+                referer = "$CEO_URL/",
+                timeout = 10
+            )
+        }.getOrNull() ?: return ModproFetchResult()
+        if (res.code == 429) {
+            noteModproRateLimit(res.headers["retry-after"], translate = true)
+            return ModproFetchResult()
         }
-        return null
+        if (res.code == 404 || res.code == 410) return ModproFetchResult(fatal = true)
+        if (res.code !in 200..299) return ModproFetchResult()
+        val text = res.text
+        if (text.isBlank()) return ModproFetchResult()
+        if (!text.contains("thenaukriadda", true) && !text.contains("sid=", true) &&
+            !text.contains("entry-content", true)
+        ) return ModproFetchResult()
+        val doc = runCatching { Jsoup.parse(text, url) }.getOrNull() ?: return ModproFetchResult()
+        if (isCloudflareChallenge(doc)) return ModproFetchResult()
+        return ModproFetchResult(page = FetchedPage(url = url, text = text))
+    }
+
+    private suspend fun fetchModproPageNetwork(url: String): FetchedPage? {
+        val host = hostOf(url)
+        // links.modpro.blog (and any modpro host already seen failing system DNS) stalls on broken
+        // ISP resolvers, so skip NiceHttp and go straight to the dedicated client.
+        val skipNiceHttp = host.endsWith("modpro.blog") &&
+            (host.startsWith("links.") || host in dnsFallbackHosts)
+        val deadline = System.currentTimeMillis() + MODPRO_FETCH_DEADLINE_MS
+        var attempt = 0
+        while (true) {
+            val direct = tryModproDirect(url, skipNiceHttp)
+            direct.page?.let { return it }
+            if (direct.fatal) return null
+            // episodes.modpro.blog enforces Cloudflare 429 after ~5 hits/10s per IP; translate.goog
+            // fetches the same page through Google's infrastructure and returns identical sid links.
+            val translated = tryModproTranslate(url)
+            translated.page?.let { return it }
+            if (translated.fatal) return null
+
+            val now = System.currentTimeMillis()
+            if (now >= deadline) return null
+            val waitDirect = (modproDirectCooldownUntil - now).coerceAtLeast(0L)
+            val waitTranslate = (modproTranslateCooldownUntil - now).coerceAtLeast(0L)
+            val waitMs = when {
+                waitDirect == 0L && waitTranslate == 0L -> 400L + attempt * 250L
+                waitDirect == 0L -> waitTranslate
+                waitTranslate == 0L -> waitDirect
+                else -> minOf(waitDirect, waitTranslate)
+            }
+            delay(waitMs.coerceIn(150L, 2500L))
+            attempt++
+        }
     }
 
     // NiceHttp's FormBody uses addEncoded(), so values must be form-urlencoded before being passed,
@@ -1614,7 +1785,7 @@ class MoviesMod : MainAPI() {
                 data = encodeFormData(data),
                 headers = headers,
                 cookies = jar,
-                timeout = 8
+                timeout = 10
             )
         }.onFailure { Log.e(TAG, "thenaukriadda POST failed $url: ${it.message}") }.getOrNull() ?: return null
         if (res.code !in 200..299) {
@@ -1629,7 +1800,7 @@ class MoviesMod : MainAPI() {
         val seen = mutableSetOf<String>()
 
         var currentRes = runCatching {
-            app.get(sidUrl, headers = baseHeaders(), timeout = 8)
+            app.get(sidUrl, headers = baseHeaders(), timeout = 10)
         }.getOrNull() ?: return null
         if (currentRes.code !in 200..299) return null
         mergeCookies(jar, currentRes)
@@ -1699,7 +1870,7 @@ class MoviesMod : MainAPI() {
                         headers = baseHeaders(),
                         referer = "$THENAUKRI_URL/",
                         cookies = goCookies.toMap(),
-                        timeout = 8
+                        timeout = 12
                     )
                 }.getOrNull() ?: return null
                 if (next.code !in 200..399) return null
@@ -1716,16 +1887,29 @@ class MoviesMod : MainAPI() {
             if (redirect != null) {
                 val nextUrl = absoluteUrl(pageUrl, redirect)
                 if (!nextUrl.startsWith("http") || !seen.add("get:$nextUrl")) return null
-                val next = runCatching {
+                // driveseed.org /r occasionally stalls for several seconds before answering,
+                // so give it a longer budget and one retry instead of dropping the whole source.
+                var next = runCatching {
                     app.get(
                         nextUrl,
                         headers = baseHeaders(),
                         referer = pageUrl,
                         cookies = jar.toMap(),
-                        timeout = 8
+                        timeout = 12
                     )
-                }.getOrNull() ?: return null
-                if (next.code !in 200..399) return null
+                }.getOrNull()
+                if (next == null || next.code !in 200..399) {
+                    next = runCatching {
+                        app.get(
+                            nextUrl,
+                            headers = baseHeaders(),
+                            referer = pageUrl,
+                            cookies = jar.toMap(),
+                            timeout = 12
+                        )
+                    }.getOrNull()
+                }
+                if (next == null || next.code !in 200..399) return null
                 mergeCookies(jar, next)
                 currentUrl = nextUrl
                 currentRes = next
@@ -1757,7 +1941,7 @@ class MoviesMod : MainAPI() {
         page.document.select("a[href]").forEach { a ->
             val href = a.attr("href").trim()
             if (href.isBlank() || href.startsWith("#")) return@forEach
-            val abs = absoluteUrl(base, href)
+            val abs = absoluteUrl(base, unwrapTranslateUrl(href))
             if (!abs.startsWith("http")) return@forEach
             if (!hostOf(abs).contains("thenaukriadda")) return@forEach
             if (a.text().contains("comment", true)) return@forEach
@@ -1791,33 +1975,34 @@ class MoviesMod : MainAPI() {
         source: LinkSource,
         pageTitle: String,
         callback: (ExtractorLink) -> Unit,
-        emitted: MutableSet<String>
+        emitted: MutableSet<String>,
+        pollBudgetMs: Long = ZFILE_POLL_BUDGET_MS
     ): Boolean {
         val filePath = runCatching { URI(fileUrl).path.orEmpty() }.getOrDefault("")
         if (filePath.startsWith("/list/")) {
             // Batch page: a list of /file/<id> entries (e.g. all episodes of a season or zip mirrors)
-            val listFiles = fileDoc.select("a[href]").mapNotNull { a ->
+            val listAnchors = fileDoc.select("a[href]").mapNotNull { a ->
                 val abs = absoluteUrl(fileUrl, a.attr("href").trim())
                 if (!abs.startsWith("http") || !hostOf(abs).contains("driveseed.org")) return@mapNotNull null
                 val p = runCatching { URI(abs).path.orEmpty() }.getOrDefault("")
-                if (p.startsWith("/file/") && p.length > "/file/".length) abs else null
-            }.distinctBy { urlKey(it) }
-            if (listFiles.isEmpty()) return false
-            val listTitle = fileDoc.selectFirst("h3, h1, h2")?.text()?.trim().orEmpty()
-                .ifBlank { pageTitle }.ifBlank { source.label }
-            val listSemaphore = Semaphore(8)
+                if (p.startsWith("/file/") && p.length > "/file/".length) abs to a.text().trim() else null
+            }.distinctBy { urlKey(it.first) }
+            if (listAnchors.isEmpty()) return false
+            val headingText = fileDoc.selectFirst("h3, h1, h2")?.text()?.trim().orEmpty()
+            val listTitle = headingText.takeUnless { it.isBlank() || it.toLongOrNull() != null }
+                ?: listAnchors.first().second.ifBlank { pageTitle }.ifBlank { source.label }
             val results = coroutineScope {
-                listFiles.map { listFileUrl ->
+                listAnchors.map { (listFileUrl, _) ->
                     async {
-                        listSemaphore.withPermit {
-                            val res = runCatching {
-                                app.get(listFileUrl, headers = baseHeaders(), referer = fileUrl, timeout = 9)
-                            }.getOrNull()
-                            if (res == null || res.code !in 200..299) return@withPermit false
+                        val res = drivePermits.withPermit {
                             runCatching {
-                                collectDriveLinks(listFileUrl, res.document, source, listTitle, callback, emitted)
-                            }.onFailure { Log.e(TAG, "list file failed $listFileUrl: ${it.message}") }.getOrDefault(false)
+                                app.get(listFileUrl, headers = baseHeaders(), referer = fileUrl, timeout = 14)
+                            }.getOrNull()
                         }
+                        if (res == null || res.code !in 200..299) return@async false
+                        runCatching {
+                            collectDriveLinks(listFileUrl, res.document, source, listTitle, callback, emitted, pollBudgetMs)
+                        }.onFailure { Log.e(TAG, "list file failed $listFileUrl: ${it.message}") }.getOrDefault(false)
                     }
                 }.awaitAll()
             }
@@ -1828,8 +2013,11 @@ class MoviesMod : MainAPI() {
         val fileName = info.name.ifBlank { pageTitle }.ifBlank { source.label }.ifBlank { "Video" }
         val sizeText = extractSizeLabel(info.size) ?: info.size
         val quality = qualityFromText(source.label, fileName, fileDoc.title())
-        val official = source.flow == "ceo"
+        val fileId = if (filePath.startsWith("/file/")) filePath.removePrefix("/file/").trim('/') else ""
         var found = false
+
+        fun hasWorkers(doc: Document): Boolean =
+            doc.select("a[href*='workers.dev'], [data-url*='workers.dev']").isNotEmpty()
 
         suspend fun emitWorkersOne(href: String, referer: String, serverLabel: String, badgeOverride: String? = null) {
             if (!emitted.add(href)) return
@@ -1842,10 +2030,11 @@ class MoviesMod : MainAPI() {
                 return
             }
             val badge = badgeOverride ?: linkBadge(href, fileName)
-            val mode = "Download"
+            // Worker mirrors serve the original video file (playable in the player) or an archive.
+            val mode = if (isArchiveBadge(badge)) "Download" else "Watch"
             callback(newExtractorLink(
                 source = "MoviesMod",
-                name = buildLinkName(fileName, serverLabel, sizeText, mode, badge, official),
+                name = buildLinkName(fileName, serverLabel, sizeText, mode, badge),
                 url = href,
                 type = ExtractorLinkType.VIDEO
             ) {
@@ -1861,7 +2050,11 @@ class MoviesMod : MainAPI() {
                 val href = absoluteUrl(referer, a.attr("href").trim())
                 if (!href.startsWith("http")) return@forEach
                 if (!hostOf(href).contains("workers.dev")) return@forEach
-                emitWorkersOne(href, referer, serverLabel, null)
+                val text = cleanServerText(a.text())
+                val label = text.takeIf {
+                    it.isNotBlank() && !it.contains("download", true) && !it.contains("login", true)
+                } ?: serverLabel
+                emitWorkersOne(href, referer, label, null)
             }
             // Some pages expose the direct URL only in data-url attributes.
             doc.select("[data-url]").forEach { el ->
@@ -1872,7 +2065,32 @@ class MoviesMod : MainAPI() {
             }
         }
 
-        // Direct "Cloud Download" (r2.dev) links are playable in the player: tag them as [Watch].
+        suspend fun emitZfileWorkers(doc: Document, referer: String): Boolean {
+            var any = false
+            doc.select("a[href]").forEach { a ->
+                val href = absoluteUrl(referer, a.attr("href").trim())
+                if (!href.startsWith("http")) return@forEach
+                if (!hostOf(href).contains("workers.dev")) return@forEach
+                val text = cleanServerText(a.text())
+                // "Cloud Resume Download (Zip)" is a zipped copy (download only); "Original Download"
+                // is the actual video file, which the player can stream directly from the worker.
+                val isZip = text.contains("zip", true) || text.contains("resume", true)
+                val badge = if (isZip) "ZIP" else linkBadge(href, fileName)
+                val label = if (isZip) "DriveSeed Zip" else "DriveSeed Original"
+                emitWorkersOne(href, referer, label, badge)
+                any = true
+            }
+            doc.select("[data-url]").forEach { el ->
+                val href = absoluteUrl(referer, el.attr("data-url").trim())
+                if (!href.startsWith("http")) return@forEach
+                if (!hostOf(href).contains("workers.dev")) return@forEach
+                emitWorkersOne(href, referer, "DriveSeed Original", null)
+                any = true
+            }
+            return any
+        }
+
+        // Direct "Cloud Download" (r2.dev) links are download mirrors: tag them as [Download].
         fileDoc.select("a[href]").forEach { a ->
             val href = absoluteUrl(fileUrl, a.attr("href").trim())
             if (!href.startsWith("http")) return@forEach
@@ -1880,11 +2098,32 @@ class MoviesMod : MainAPI() {
             if (!(host.endsWith(".r2.dev") || host.contains("r2.cloudflarestorage.com"))) return@forEach
             if (!emitted.add(href)) return@forEach
             val badge = linkBadge(href, fileName)
-            val serverLabel = "DriveSeed Cloud"
-            val mode = "Watch"
             callback(newExtractorLink(
                 source = "MoviesMod",
-                name = buildLinkName(fileName, serverLabel, sizeText, mode, badge, official),
+                name = buildLinkName(fileName, "DriveSeed Cloud", sizeText, "Download", badge),
+                url = href,
+                type = ExtractorLinkType.VIDEO
+            ) {
+                this.referer = fileUrl
+                this.quality = quality
+                this.headers = mapOf("User-Agent" to UA, "Referer" to fileUrl)
+            })
+            found = true
+        }
+
+        // G-Drive mirrors are download-only links.
+        fileDoc.select("a[href]").forEach { a ->
+            val href = absoluteUrl(fileUrl, a.attr("href").trim())
+            if (!href.startsWith("http")) return@forEach
+            val host = hostOf(href)
+            if (!(host.contains("drive.google.com") || host.contains("drive.usercontent.google.com") ||
+                    host.contains("docs.google.com"))
+            ) return@forEach
+            if (!emitted.add(href)) return@forEach
+            val badge = linkBadge(href, fileName)
+            callback(newExtractorLink(
+                source = "MoviesMod",
+                name = buildLinkName(fileName, "G-Drive", sizeText, "Download", badge),
                 url = href,
                 type = ExtractorLinkType.VIDEO
             ) {
@@ -1919,81 +2158,154 @@ class MoviesMod : MainAPI() {
                 zfileUrls.add(abs)
             }
         }
+        // The /wfile/ page exists only for files whose /file/ page links to it (older files answer
+        // "Server or Feature is not Available"), so do not probe it blindly. /zfile/ is the
+        // generation entry point and is probed by id when the /file/ page does not link it.
+        if (fileId.isNotBlank() && zfileUrls.isEmpty()) {
+            zfileUrls.add("$DRIVESEED_URL/zfile/$fileId")
+        }
 
         // /wfile (worker mirrors + refresh form) and /zfile (original + zip mirrors) are independent
         // pages, so fetch them in parallel instead of one after the other.
         coroutineScope {
             val wfileJobs = wfileEntries.map { (wUrl, label) ->
                 async {
-                    val subRes = runCatching {
-                        app.get(wUrl, headers = baseHeaders(), referer = fileUrl, timeout = 9)
-                    }.getOrNull() ?: return@async
+                    val subRes = drivePermits.withPermit {
+                        runCatching {
+                            app.get(wUrl, headers = baseHeaders(), referer = fileUrl, timeout = 14)
+                        }.getOrNull()
+                    } ?: return@async
                     if (subRes.code !in 200..299) return@async
                     var subDoc = subRes.document
                     var subFinalUrl = subRes.url.ifBlank { wUrl }
-                    var hasWorkers = subDoc.select("a[href*='workers.dev'], [data-url*='workers.dev']").isNotEmpty()
-                    if (!hasWorkers) {
+                    var workersReady = hasWorkers(subDoc)
+                    if (!workersReady) {
                         val refreshForm = subDoc.selectFirst("form#refreshfile, form[action*='/refresh/']")
                         if (refreshForm != null) {
                             val action = absoluteUrl(subFinalUrl, refreshForm.attr("action"))
-                            val refreshed = runCatching {
-                                app.post(
-                                    action,
-                                    data = encodeFormData(formFields(refreshForm)),
-                                    headers = baseHeaders(),
-                                    referer = subFinalUrl,
-                                    cookies = subRes.cookies,
-                                    timeout = 9
-                                )
-                            }.getOrNull()
+                            val refreshed = drivePermits.withPermit {
+                                runCatching {
+                                    app.post(
+                                        action,
+                                        data = encodeFormData(formFields(refreshForm)),
+                                        headers = baseHeaders(),
+                                        referer = subFinalUrl,
+                                        cookies = subRes.cookies,
+                                        timeout = 14
+                                    )
+                                }.getOrNull()
+                            }
                             if (refreshed != null && refreshed.code in 200..299) {
                                 val candidate = refreshed.document
-                                if (candidate.select("a[href*='workers.dev'], [data-url*='workers.dev']").isNotEmpty()) {
+                                if (hasWorkers(candidate)) {
                                     subDoc = candidate
                                     subFinalUrl = refreshed.url.ifBlank { action }
-                                    hasWorkers = true
+                                    workersReady = true
                                 } else {
                                     extractJsRedirect(refreshed.text)?.let { redir ->
                                         val nextUrl = absoluteUrl(refreshed.url.ifBlank { action }, redir)
-                                        val next = runCatching {
-                                            app.get(
-                                                nextUrl,
-                                                headers = baseHeaders(),
-                                                referer = refreshed.url.ifBlank { action },
-                                                cookies = refreshed.cookies,
-                                                timeout = 9
-                                            )
-                                        }.getOrNull()
+                                        val next = drivePermits.withPermit {
+                                            runCatching {
+                                                app.get(
+                                                    nextUrl,
+                                                    headers = baseHeaders(),
+                                                    referer = refreshed.url.ifBlank { action },
+                                                    cookies = refreshed.cookies,
+                                                    timeout = 14
+                                                )
+                                            }.getOrNull()
+                                        }
                                         if (next != null && next.code in 200..299) {
                                             subDoc = next.document
                                             subFinalUrl = next.url.ifBlank { nextUrl }
-                                            hasWorkers = subDoc.select("a[href*='workers.dev'], [data-url*='workers.dev']").isNotEmpty()
+                                            workersReady = hasWorkers(subDoc)
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    if (hasWorkers) emitWorkersFrom(subDoc, subFinalUrl, label)
+                    if (workersReady) emitWorkersFrom(subDoc, subFinalUrl, label)
                 }
             }
             val zfileJobs = zfileUrls.map { zUrl ->
                 async {
-                    val subRes = runCatching {
-                        app.get(zUrl, headers = baseHeaders(), referer = fileUrl, timeout = 9)
-                    }.getOrNull() ?: return@async
+                    val subRes = drivePermits.withPermit {
+                        runCatching {
+                            app.get(zUrl, headers = baseHeaders(), referer = fileUrl, timeout = 14)
+                        }.getOrNull()
+                    } ?: return@async
                     if (subRes.code !in 200..299) return@async
                     val subDoc = subRes.document
-                    val finalZUrl = subRes.url.ifBlank { zUrl }
-                    subDoc.select("a[href]").forEach { a ->
-                        val href = absoluteUrl(finalZUrl, a.attr("href").trim())
-                        if (!href.startsWith("http")) return@forEach
-                        if (!hostOf(href).contains("workers.dev")) return@forEach
-                        val text = cleanServerText(a.text())
-                        val isZip = text.contains("zip", true) || linkBadge(href, fileName) == "ZIP"
-                        val serverLabel = if (isZip) "DriveSeed Zip" else "DriveSeed Original"
-                        val badge = if (isZip) "ZIP" else linkBadge(href, fileName)
-                        emitWorkersOne(href, finalZUrl, serverLabel, badge)
+                    if (hasWorkers(subDoc)) {
+                        emitZfileWorkers(subDoc, subRes.url.ifBlank { zUrl })
+                        return@async
+                    }
+                    // Old /zfile/ pages show a "Generate Cloud Link" button that POSTs action=cloud
+                    // with a per-page key; driveseed then prepares the link asynchronously (~10-40s).
+                    val html = subRes.text
+                    val key = Regex("""formData\.append\(\s*["']key["']\s*,\s*["']([^"']+)["']\s*\)""")
+                        .find(html)?.groupValues?.getOrNull(1)
+                    val canGenerate = subDoc.selectFirst("#cloud") != null || html.contains("Generate Cloud Link")
+                    val initialText = subDoc.body()?.text().orEmpty()
+                    val preparing = initialText.contains("Preparing", true) || initialText.contains("Starting...", true) ||
+                        initialText.contains("Queued", true)
+                    var posted = false
+                    if (canGenerate && !key.isNullOrBlank()) {
+                        val postRes = drivePermits.withPermit {
+                            runCatching {
+                                app.post(
+                                    zUrl,
+                                    data = encodeFormData(mapOf("action" to "cloud", "key" to key, "action_token" to "")),
+                                    headers = baseHeaders() + mapOf(
+                                        "x-token" to "driveseed.org",
+                                        "Origin" to DRIVESEED_URL,
+                                        "Referer" to zUrl,
+                                        "Accept" to "*/*"
+                                    ),
+                                    referer = zUrl,
+                                    cookies = subRes.cookies,
+                                    timeout = 15
+                                )
+                            }.onFailure { Log.e(TAG, "zfile generate failed $zUrl: ${it.message}") }.getOrNull()
+                        }
+                        posted = postRes != null && postRes.code in 200..299 &&
+                            !postRes.text.contains("\"error\":true", true)
+                        if (postRes != null && postRes.code !in 200..299) {
+                            Log.e(TAG, "zfile generate code=${postRes.code} $zUrl")
+                        }
+                    }
+                    // Nothing to wait for (feature unavailable / login required / POST rejected).
+                    if (!posted && !preparing) return@async
+                    val started = System.currentTimeMillis()
+                    val deadline = started + pollBudgetMs
+                    var waitMs = 1500L
+                    while (System.currentTimeMillis() < deadline) {
+                        delay(waitMs)
+                        waitMs = 2500L
+                        val poll = drivePermits.withPermit {
+                            runCatching {
+                                app.get(
+                                    zUrl,
+                                    headers = baseHeaders() + mapOf("Cache-Control" to "no-cache"),
+                                    referer = fileUrl,
+                                    timeout = 14
+                                )
+                            }.getOrNull()
+                        } ?: continue
+                        if (poll.code !in 200..299) continue
+                        val pollDoc = poll.document
+                        if (hasWorkers(pollDoc)) {
+                            emitZfileWorkers(pollDoc, poll.url.ifBlank { zUrl })
+                            break
+                        }
+                        // The Preparing page always contains a hidden "Failed to generate" template
+                        // text, so only treat it as finished/failed when the page is back at its
+                        // initial "Generate Cloud Link" state.
+                        val pollText = pollDoc.body()?.text().orEmpty()
+                        val backToGenerate = pollDoc.selectFirst("#cloud") != null ||
+                            pollText.contains("Generate Cloud Link")
+                        if (backToGenerate && System.currentTimeMillis() - started >= 5000L) break
                     }
                 }
             }
@@ -2024,8 +2336,25 @@ class MoviesMod : MainAPI() {
 
         val sidLinks = linkedSetOf<String>()
         val directFiles = linkedSetOf<String>()
-        if (startHost.contains("thenaukriadda")) {
-            sidLinks.add(startUrl)
+        if (source.flow == "ceo-ref" && source.targetEpisode >= 0) {
+            // Deferred source: fetch the block page now and pick only the anchors for this episode
+            // (targetEpisode == 0 means All Episodes Batch).
+            val blockPage = semaphore.withPermit { fetchModproPage(startUrl) } ?: return false
+            val parsed = runCatching { parseModproEpisodes(blockPage) }.getOrNull() ?: return false
+            val anchors = if (source.targetEpisode == 0) {
+                // Batch/Zip pages repeat the same ZIP files under "Fast Server 1/2 (G-Drive)";
+                // when a real "All Episodes Batch" anchor exists it already lists every file.
+                val mainBatch = parsed.batches.filter {
+                    it.label.contains("batch", true) || it.label.contains("all episode", true)
+                }
+                if (mainBatch.isNotEmpty()) mainBatch else parsed.batches
+            } else {
+                parsed.episodes[source.targetEpisode].orEmpty()
+            }
+            for (anchor in anchors) sidLinks.add(anchor.url)
+            if (sidLinks.isEmpty()) return false
+        } else if (startHost.contains("thenaukriadda")) {
+            sidLinks.add(unwrapTranslateUrl(startUrl))
         } else if (isDriveTargetUrl(startUrl)) {
             directFiles.add(startUrl)
         } else {
@@ -2049,6 +2378,10 @@ class MoviesMod : MainAPI() {
             }
         }
         if (sidLinks.isEmpty() && directFiles.isEmpty()) return false
+        val isBatchSource = source.targetEpisode == 0 ||
+            source.button.contains("batch", true) ||
+            pageTitle.contains("جميع الحلقات")
+        val pollBudgetMs = if (isBatchSource) BATCH_ZFILE_POLL_BUDGET_MS else ZFILE_POLL_BUDGET_MS
 
         // Resolve and collect each sid chain independently so a slow chain never delays the others.
         val listFileKeys = ConcurrentHashMap.newKeySet<String>()
@@ -2073,7 +2406,7 @@ class MoviesMod : MainAPI() {
                             return@withPermit false
                         }
                         runCatching {
-                            collectDriveLinks(target.url, target.page.document, source, pageTitle, callback, emitted)
+                            collectDriveLinks(target.url, target.page.document, source, pageTitle, callback, emitted, pollBudgetMs)
                         }.onFailure { Log.e(TAG, "driveseed collect failed ${target.url}: ${it.message}") }.getOrDefault(false)
                     }
                 }
@@ -2087,7 +2420,7 @@ class MoviesMod : MainAPI() {
                         }.getOrNull()
                         if (res == null || res.code !in 200..299) return@withPermit false
                         runCatching {
-                            collectDriveLinks(fileUrl, res.document, source, pageTitle, callback, emitted)
+                            collectDriveLinks(fileUrl, res.document, source, pageTitle, callback, emitted, pollBudgetMs)
                         }.onFailure { Log.e(TAG, "driveseed collect failed $fileUrl: ${it.message}") }.getOrDefault(false)
                     }
                 }
@@ -2099,7 +2432,6 @@ class MoviesMod : MainAPI() {
 
     private suspend fun processSource(source: LinkSource, callback: (ExtractorLink) -> Unit): Boolean {
         val cloudUrl = source.url
-        val official = source.flow == "ceo"
         val doc = runCatching {
             app.get(cloudUrl, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 20).document
         }.getOrNull() ?: return false
@@ -2118,7 +2450,7 @@ class MoviesMod : MainAPI() {
             val href = absoluteUrl(cloudUrl, btn.attr("href"))
             if (!href.startsWith("http")) continue
             val emitted = runCatching {
-                resolveButton(cloudUrl, href, serverLabel, rowLabel, fileName, baseQuality, sizeText, callback, official)
+                resolveButton(cloudUrl, href, serverLabel, rowLabel, fileName, baseQuality, sizeText, callback)
             }.getOrElse { false }
             if (emitted) found = true
         }
@@ -2148,15 +2480,14 @@ class MoviesMod : MainAPI() {
         fileName: String,
         quality: Int,
         sizeLabel: String,
-        callback: (ExtractorLink) -> Unit,
-        official: Boolean = false
+        callback: (ExtractorLink) -> Unit
     ): Boolean {
         if (serverLabel == "GoFile") {
             val goFileUrl = runCatching {
                 app.get(href, headers = baseHeaders(), referer = cloudUrl, timeout = 15).url
             }.getOrNull()
             if (goFileUrl.isNullOrBlank()) return false
-            return extractGoFile(goFileUrl, serverLabel, fileName, quality, sizeLabel, callback, official)
+            return extractGoFile(goFileUrl, serverLabel, fileName, quality, sizeLabel, callback)
         }
 
         val res = runCatching {
@@ -2165,7 +2496,7 @@ class MoviesMod : MainAPI() {
         val linkLabel = displayLabel(rowLabel, fileName)
         if (res.code !in 300..399) {
             return if (res.code in 200..299) {
-                resolveGenericPage(href, cloudUrl, serverLabel, linkLabel, quality, callback, 0, fileName, sizeLabel, official)
+                resolveGenericPage(href, cloudUrl, serverLabel, linkLabel, quality, callback, 0, fileName, sizeLabel)
             } else false
         }
         val loc = res.headers["location"]?.trim()?.takeIf { it.isNotBlank() } ?: return false
@@ -2180,20 +2511,20 @@ class MoviesMod : MainAPI() {
                 val info = fetchPixeldrainInfo(id)
                 val finalName = fileName.ifBlank { info?.first.orEmpty() }
                 val finalSize = info?.second?.takeIf { it.isNotBlank() } ?: sizeLabel
-                emitLink(callback, serverLabel, linkLabel, link, quality, PIXELDRAIN_REFERER, finalName, finalSize, official)
+                emitLink(callback, serverLabel, linkLabel, link, quality, PIXELDRAIN_REFERER, finalName, finalSize)
                 true
             }
 
-            host.contains("gofile") -> extractGoFile(target, serverLabel, fileName, quality, sizeLabel, callback, official)
+            host.contains("gofile") -> extractGoFile(target, serverLabel, fileName, quality, sizeLabel, callback)
             host.contains("t.me") || host.contains("telegram") -> false
             isDirectMedia(target, host) -> {
                 val finalName = fileName.ifBlank { linkLabel }
                 val finalSize = sizeLabel.ifBlank { probeSize(target, FILESDL_REFERER) }
-                emitLink(callback, serverLabel, linkLabel, target, quality, FILESDL_REFERER, finalName, finalSize, official)
+                emitLink(callback, serverLabel, linkLabel, target, quality, FILESDL_REFERER, finalName, finalSize)
                 true
             }
 
-            else -> resolveGenericPage(target, cloudUrl, serverLabel, linkLabel, quality, callback, 0, fileName, sizeLabel, official)
+            else -> resolveGenericPage(target, cloudUrl, serverLabel, linkLabel, quality, callback, 0, fileName, sizeLabel)
         }
     }
 
@@ -2236,8 +2567,7 @@ class MoviesMod : MainAPI() {
         fileName: String,
         quality: Int,
         sizeLabel: String,
-        callback: (ExtractorLink) -> Unit,
-        official: Boolean = false
+        callback: (ExtractorLink) -> Unit
     ): Boolean {
         val contentId = goFileUrl.substringBefore("?").trimEnd('/').substringAfterLast('/')
         if (contentId.isBlank()) return false
@@ -2293,14 +2623,15 @@ class MoviesMod : MainAPI() {
                 else -> childName.ifBlank { fileName }
             }
             val badge = linkBadge(item.link, primary)
-            val mode = if (badge == "M3U8 / HLS") "Watch" else "Download"
+            // GoFile links are account-gated downloads (not plain progressive streams).
+            val mode = "Download"
             val sizeText = if (item.size > 0) formatBytes(item.size) else sizeLabel.ifBlank { extractSizeLabel(item.name).orEmpty() }
             val fileQuality = if (isArchive) quality else qualityFromText(primary, item.name, fileName).let {
                 if (it != Qualities.Unknown.value) it else quality
             }
             callback(newExtractorLink(
                 source = "MoviesMod",
-                name = buildLinkName(primary, serverLabel, sizeText, mode, badge, official),
+                name = buildLinkName(primary, serverLabel, sizeText, mode, badge),
                 url = item.link,
                 type = if (badge == "M3U8 / HLS") ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             ) {
@@ -2339,8 +2670,7 @@ class MoviesMod : MainAPI() {
         callback: (ExtractorLink) -> Unit,
         depth: Int = 0,
         fileName: String = "",
-        sizeLabel: String = "",
-        official: Boolean = false
+        sizeLabel: String = ""
     ): Boolean {
         if (depth > 2) return false
         val res = runCatching {
@@ -2354,7 +2684,7 @@ class MoviesMod : MainAPI() {
                     probeSize(finalUrl, referer)
                 } else ""
             }
-            emitLink(callback, serverLabel, label, finalUrl, quality, referer, fileName, finalSize, official)
+            emitLink(callback, serverLabel, label, finalUrl, quality, referer, fileName, finalSize)
             return true
         }
         val html = res.text
@@ -2362,7 +2692,7 @@ class MoviesMod : MainAPI() {
         val links = MEDIA_URL_REGEX.findAll(plain).map { it.value }.distinct().toList()
         if (links.isNotEmpty()) {
             links.take(8).forEach { link ->
-                emitLink(callback, serverLabel, label, link, quality, finalUrl, fileName, sizeLabel, official)
+                emitLink(callback, serverLabel, label, link, quality, finalUrl, fileName, sizeLabel)
             }
             return true
         }
@@ -2389,7 +2719,7 @@ class MoviesMod : MainAPI() {
         var any = false
         next.take(4).forEach { nextUrl ->
             if (nextUrl != finalUrl && resolveGenericPage(
-                    nextUrl, finalUrl, serverLabel, label, quality, callback, depth + 1, fileName, sizeLabel, official
+                    nextUrl, finalUrl, serverLabel, label, quality, callback, depth + 1, fileName, sizeLabel
                 )
             ) {
                 any = true
@@ -2406,20 +2736,28 @@ class MoviesMod : MainAPI() {
         quality: Int,
         referer: String?,
         fileName: String = "",
-        sizeLabel: String = "",
-        official: Boolean = false
+        sizeLabel: String = ""
     ) {
         val isDownloader = isVideoDownloaderLink(url, referer.orEmpty(), fileName, label)
         val rawBadge = linkBadge(url, fileName)
         val badge = if (isDownloader && rawBadge == "M3U8 / HLS") "VIDEO" else rawBadge
-        val isM3u8 = badge == "M3U8 / HLS" && !isDownloader
-        val mode = if (isM3u8) "Watch" else "Download"
+        val host = hostOf(url)
+        // r2.dev / G-Drive / pixeldrain / GoFile are download mirrors (even when the bytes are a video).
+        val downloadOnlyHost = host.endsWith(".r2.dev") || host.contains("r2.cloudflarestorage.com") ||
+            host.contains("drive.google.com") || host.contains("drive.usercontent.google.com") ||
+            host.contains("docs.google.com") || host.contains("pixeldrain") || host.contains("gofile.io")
+        // [Watch] is only for links the player can actually open: HLS manifests and progressive video files.
+        val watchable = !isDownloader && !isArchiveBadge(badge) && !downloadOnlyHost &&
+            (badge == "M3U8 / HLS" || badge == "MP4" || badge == "MKV" || badge == "WEBM" ||
+                badge == "MOV" || badge == "AVI")
+        val isM3u8 = watchable && badge == "M3U8 / HLS"
+        val mode = if (watchable) "Watch" else "Download"
         val primary = fileName.ifBlank { label }.ifBlank { "Video" }
         val headers = mutableMapOf("User-Agent" to UA)
         if (!referer.isNullOrBlank()) headers["Referer"] = referer
         callback(newExtractorLink(
             source = "MoviesMod",
-            name = buildLinkName(primary, serverLabel, sizeLabel, mode, badge, official),
+            name = buildLinkName(primary, serverLabel, sizeLabel, mode, badge),
             url = url,
             type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
         ) {
@@ -2429,15 +2767,15 @@ class MoviesMod : MainAPI() {
         })
     }
 
-    private fun sourceTag(official: Boolean): String = if (official) "[رسمي]" else "[غير رسمي]"
+    private fun isArchiveBadge(badge: String): Boolean =
+        badge == "ZIP" || badge == "RAR" || badge == "7Z"
 
     private fun buildLinkName(
         fileLabel: String,
         serverLabel: String,
         sizeText: String,
         mode: String,
-        badge: String,
-        official: Boolean = false
+        badge: String
     ): String {
         val parts = mutableListOf<String>()
         val cleanFile = SPACES_REGEX.replace(fileLabel.trim(), " ").ifBlank { "Video" }
@@ -2448,23 +2786,30 @@ class MoviesMod : MainAPI() {
         if (sizeText.isNotBlank()) parts.add(sizeText)
         parts.add("[$mode]")
         parts.add("[$badge]")
-        parts.add(sourceTag(official))
         return parts.joinToString(" · ")
     }
 
     private fun linkBadge(url: String, fileName: String = ""): String {
         val cleanUrl = url.substringBefore("?").lowercase()
         val cleanName = fileName.substringBefore("?").lowercase()
+        // Archives are checked first: worker zips often carry names like "file.mkv.zip" and
+        // "Cloud Resume Download (Zip)" workers carry the archive name only in the URL tail.
+        val archive = ARCHIVE_NAME_REGEX.find(cleanName)?.groupValues?.getOrNull(1)
+            ?: ARCHIVE_NAME_REGEX.find(cleanUrl)?.groupValues?.getOrNull(1)
+        if (archive != null) {
+            return when (archive) {
+                "zip" -> "ZIP"
+                "rar" -> "RAR"
+                else -> "7Z"
+            }
+        }
         return when {
-            cleanUrl.contains(".m3u8") || cleanName.endsWith(".m3u8") || cleanName.contains("hls") -> "M3U8 / HLS"
-            cleanUrl.endsWith(".mp4") || cleanName.endsWith(".mp4") -> "MP4"
-            cleanUrl.endsWith(".mkv") || cleanName.endsWith(".mkv") -> "MKV"
-            cleanUrl.endsWith(".webm") || cleanName.endsWith(".webm") -> "WEBM"
-            cleanUrl.endsWith(".mov") || cleanName.endsWith(".mov") -> "MOV"
-            cleanUrl.endsWith(".avi") || cleanName.endsWith(".avi") -> "AVI"
-            cleanUrl.endsWith(".zip") || cleanName.endsWith(".zip") -> "ZIP"
-            cleanUrl.endsWith(".rar") || cleanName.endsWith(".rar") -> "RAR"
-            cleanUrl.endsWith(".7z") || cleanName.endsWith(".7z") -> "7Z"
+            cleanUrl.contains(".m3u8") || cleanName.contains(".m3u8") || cleanName.contains("hls") -> "M3U8 / HLS"
+            cleanUrl.contains(".mp4") || cleanName.contains(".mp4") -> "MP4"
+            cleanUrl.contains(".mkv") || cleanName.contains(".mkv") -> "MKV"
+            cleanUrl.contains(".webm") || cleanName.contains(".webm") -> "WEBM"
+            cleanUrl.contains(".mov") || cleanName.contains(".mov") -> "MOV"
+            cleanUrl.contains(".avi") || cleanName.contains(".avi") -> "AVI"
             else -> "VIDEO"
         }
     }
