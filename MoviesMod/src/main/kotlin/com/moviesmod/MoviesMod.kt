@@ -48,6 +48,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
+import java.io.IOException
 import java.net.InetAddress
 import java.net.URI
 import java.net.URLDecoder
@@ -105,11 +106,63 @@ class MoviesMod : MainAPI() {
 
     // CloudStream 4.9.1 defaults video playback to CronetDataSource, which resolves hostnames
     // with the system resolver and ignores the DoH fallback installed on app.baseClient. Returning
-    // a pass-through interceptor makes CS3IPlayer pick OkHttpDataSource (app.baseClient + DoH)
-    // instead. Extractor links must use this provider's exact name as source for the lookup in
-    // CS3IPlayer (getApiFromNameNull(link.source)?.getVideoInterceptor(link)) to find us.
+    // an interceptor makes CS3IPlayer pick OkHttpDataSource instead. Extractor links must use this
+    // provider's exact name as source for the lookup in CS3IPlayer
+    // (getApiFromNameNull(link.source)?.getVideoInterceptor(link)) to find us.
+    //
+    // The interceptor itself does two jobs:
+    //  1. Cloudflare workers/r2 requests are executed through videoTransportClient, which always
+    //     resolves with dohDns. On hotspots that blackhole *.workers.dev in the system resolver the
+    //     player's own client (app.baseClient) used to fail with UnknownHostException / error 2001
+    //     even though the exact same mirror was reachable from the plugin through DoH.
+    //  2. Download-only links (zip/rar/7z archives and G-Drive/Pixeldrain/GoFile pages) are refused
+    //     instantly. The player auto-switches to the next link on any error, so a download link used
+    //     to be handed to ExoPlayer and buffer a black screen for 20+ seconds; now it fails in
+    //     milliseconds and the player moves on (or stops) without a black screen.
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
-        return Interceptor { chain -> chain.proceed(chain.request()) }
+        // Re-assert the DoH DNS: CloudStream can rebuild app.baseClient (plugin reload, settings
+        // change) after loadLinks ran, which used to drop the DoH fallback before playback.
+        installDohDns()
+        return Interceptor { chain ->
+            val request = chain.request()
+            val url = request.url
+            val host = url.host.lowercase(Locale.US)
+            if (isDownloadOnlyPlayerUrl(url.toString())) {
+                Log.i(TAG, "player tried download-only link on $host; refused fast")
+                throw IOException("Download-only link (ZIP/RAR/7Z/G-Drive) - use Download")
+            }
+            if (host == "workers.dev" || host.endsWith(".workers.dev") ||
+                host == "r2.dev" || host.endsWith(".r2.dev")
+            ) {
+                Log.d(TAG, "video via DoH client: $host (baseDoh=${app.baseClient.dns === dohDns})")
+                return@Interceptor videoTransportClient.newCall(request).execute()
+            }
+            chain.proceed(request)
+        }
+    }
+
+    // Used only by the in-player interceptor above. Built with dohDns and no call timeout (the
+    // stream can stay open for a whole movie); read timeout is generous because cold workers can
+    // take several seconds before sending the next chunk.
+    private val videoTransportClient by lazy {
+        OkHttpClient.Builder()
+            .dns(dohDns)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    private fun isDownloadOnlyPlayerUrl(url: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val host = uri.host.orEmpty().lowercase(Locale.US)
+        if (host.contains("drive.google.com") || host.contains("drive.usercontent.google.com") ||
+            host.contains("docs.google.com") || host.contains("pixeldrain") || host.contains("gofile.io")
+        ) return true
+        val path = uri.path.orEmpty().lowercase(Locale.US).trimEnd('/')
+        return path.endsWith(".zip") || path.endsWith(".rar") || path.endsWith(".7z")
     }
 
     @Volatile
@@ -345,9 +398,6 @@ class MoviesMod : MainAPI() {
         probe
     }
 
-    @Volatile
-    private var dohDnsInstalled = false
-
     private fun dohLookup(hostname: String): List<InetAddress> {
         val lower = hostname.trim().lowercase().trimEnd('.')
         if (lower.isBlank()) return emptyList()
@@ -398,17 +448,16 @@ class MoviesMod : MainAPI() {
         }
     }
 
+    // Idempotent: checks identity every time so the fallback is re-installed if CloudStream
+    // rebuilt app.baseClient after loadLinks (plugin reload, DNS setting change, ...).
     private fun installDohDns() {
-        if (dohDnsInstalled) return
         synchronized(this) {
-            if (dohDnsInstalled) return
             runCatching {
                 val current = app.baseClient
                 if (current.dns !== dohDns) {
                     app.baseClient = current.newBuilder().dns(dohDns).build()
                     Log.i(TAG, "Installed DoH fallback DNS on app.baseClient")
                 }
-                dohDnsInstalled = true
             }.onFailure { Log.e(TAG, "Failed to install DoH DNS: ${it.message}") }
         }
     }
