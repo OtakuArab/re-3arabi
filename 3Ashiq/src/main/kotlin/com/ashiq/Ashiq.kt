@@ -456,7 +456,12 @@ class Ashiq : MainAPI() {
         val html = fetchHtml(url)
         if (html == null) return newHomePageResponse(request.name, emptyList(), false)
         val doc = Jsoup.parse(html, mainUrl)
-        val items = cardsToSearchResponses(doc.select("article.ep-card"))
+        val cards = doc.select("article.ep-card")
+        // Home rails must list every card: "أحدث الحلقات" contains one episode card per episode,
+        // and collapsing them into their series (as search does) left page 1 with a single series
+        // card instead of all 28 latest episodes. Search still groups episodes via
+        // cardsToSearchResponses().
+        val items = cards.mapNotNull { it.toSearchResponse() }.distinctBy { it.url }
         return newHomePageResponse(request.name, items, items.isNotEmpty())
     }
 
