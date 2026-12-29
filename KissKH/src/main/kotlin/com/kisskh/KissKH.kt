@@ -27,6 +27,7 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -106,29 +107,27 @@ class KissKH : MainAPI() {
     // workers.dev while Cloudflare's DoH answers immediately. If DoH fails, non-blocked hosts fall
     // back to the system resolver; known-blocked hosts fail fast with UnknownHostException.
     // ---------------------------------------------------------------------
-    private val dohBootstrapIps =
-        listOf("104.18.54.45", "104.18.50.34", "104.16.0.1", "104.21.0.1")
+    // Cloudflare's DoH endpoint is reachable through several anycast IPs. Some ISPs blackhole a
+    // subset of them, so every DoH query races the IPs in parallel and takes the first answer
+    // (otherwise one dead IP would add its full timeout to every new media host lookup).
+    private val dohBootstrapIps = listOf(
+        "104.18.54.45", "104.18.50.34", "104.16.0.1", "104.21.0.1",
+        "1.1.1.1", "1.0.0.1", "104.16.248.249", "104.16.249.249"
+    )
     private val googleDohIps = listOf("8.8.8.8", "8.8.4.4")
-    private val dohBootstrapDns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> {
-            return when (hostname.lowercase(Locale.US)) {
-                "cloudflare-dns.com" -> dohBootstrapIps.mapNotNull { ip ->
-                    runCatching { InetAddress.getByName(ip) }.getOrNull()
-                }
-                "dns.google" -> googleDohIps.mapNotNull { ip ->
-                    runCatching { InetAddress.getByName(ip) }.getOrNull()
-                }
-                else -> Dns.SYSTEM.lookup(hostname)
-            }
+    private val dohIpClients = ConcurrentHashMap<String, OkHttpClient>()
+
+    private fun dohClientFor(ip: String): OkHttpClient = dohIpClients.getOrPut(ip) {
+        val pinnedDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> =
+                listOf(InetAddress.getByName(ip))
         }
-    }
-    private val dohClient by lazy {
         OkHttpClient.Builder()
-            .dns(dohBootstrapDns)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .callTimeout(8, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
+            .dns(pinnedDns)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
+            .callTimeout(4, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
             .build()
     }
     private val dohCache = ConcurrentHashMap<String, Pair<List<InetAddress>, Long>>()
@@ -141,25 +140,54 @@ class KissKH : MainAPI() {
             lower == "kisskh.id" || lower.endsWith(".kisskh.id")
     }
 
-    private fun queryDoh(url: String): List<InetAddress> {
-        val request = Request.Builder()
-            .url(url)
-            .header("Accept", "application/dns-json")
-            .header("User-Agent", UA)
-            .build()
-        return dohClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return@use emptyList<InetAddress>()
-            val json = JSONObject(response.body.string())
-            val answers = json.optJSONArray("Answer") ?: return@use emptyList<InetAddress>()
-            val out = LinkedHashSet<String>()
-            for (i in 0 until answers.length()) {
-                val item = answers.optJSONObject(i) ?: continue
-                if (item.optInt("type", 0) != 1) continue
-                val data = item.optString("data").trim()
-                if (IPV4_REGEX.matches(data)) out.add(data)
-            }
-            out.mapNotNull { ip -> runCatching { InetAddress.getByName(ip) }.getOrNull() }
+    private fun parseDohIps(text: String): List<InetAddress> {
+        val json = runCatching { JSONObject(text) }.getOrNull() ?: return emptyList()
+        val answers = json.optJSONArray("Answer") ?: return emptyList()
+        val out = LinkedHashSet<String>()
+        for (i in 0 until answers.length()) {
+            val item = answers.optJSONObject(i) ?: continue
+            if (item.optInt("type", 0) != 1) continue
+            val data = item.optString("data").trim()
+            if (IPV4_REGEX.matches(data)) out.add(data)
         }
+        return out.mapNotNull { ip -> runCatching { InetAddress.getByName(ip) }.getOrNull() }
+    }
+
+    private fun raceDoh(urls: List<String>, ips: List<String>): List<InetAddress> {
+        val requests = urls.map { url ->
+            Request.Builder()
+                .url(url)
+                .header("Accept", "application/dns-json")
+                .header("User-Agent", UA)
+                .build()
+        }
+        val winner = java.util.concurrent.atomic.AtomicReference<List<InetAddress>?>(null)
+        val done = java.util.concurrent.CountDownLatch(1)
+        val calls = java.util.Collections.synchronizedList(ArrayList<Call>())
+        for (request in requests) {
+            for (ip in ips) {
+                Thread {
+                    val call = dohClientFor(ip).newCall(request)
+                    calls.add(call)
+                    try {
+                        val parsed = call.execute().use { response ->
+                            if (!response.isSuccessful) emptyList()
+                            else parseDohIps(response.body.string())
+                        }
+                        if (parsed.isNotEmpty() && winner.compareAndSet(null, parsed)) done.countDown()
+                    } catch (_: Throwable) {
+                    }
+                }.apply {
+                    isDaemon = true
+                    name = "kisskh-doh"
+                    start()
+                }
+            }
+        }
+        runCatching { done.await(DOH_RACE_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+        val result = winner.get().orEmpty()
+        synchronized(calls) { calls.forEach { runCatching { it.cancel() } } }
+        return result
     }
 
     private fun dohLookup(hostname: String): List<InetAddress> {
@@ -173,19 +201,17 @@ class KissKH : MainAPI() {
             if (now - savedAt < DOH_FAIL_CACHE_MS) return emptyList()
         }
         val query = runCatching { URLEncoder.encode(lower, "UTF-8") }.getOrDefault(lower)
-        val providers = listOf(
-            "https://cloudflare-dns.com/dns-query?name=$query&type=A",
-            "https://dns.google/resolve?name=$query&type=A"
-        )
+        val cfUrls = listOf("https://cloudflare-dns.com/dns-query?name=$query&type=A")
+        val googleUrls = listOf("https://dns.google/resolve?name=$query&type=A")
         var resolved: List<InetAddress> = emptyList()
-        for (url in providers) {
-            val ips = runCatching { queryDoh(url) }
-                .onFailure { Log.d(TAG, "DoH failed ($url): ${it.message}") }
-                .getOrDefault(emptyList())
-            if (ips.isNotEmpty()) {
-                resolved = ips
-                break
+        try {
+            resolved = raceDoh(cfUrls, dohBootstrapIps)
+            if (resolved.isEmpty()) {
+                Log.d(TAG, "DoH race had no Cloudflare answer for $lower, trying Google DoH")
+                resolved = raceDoh(googleUrls, googleDohIps)
             }
+        } catch (e: Exception) {
+            Log.d(TAG, "DoH failed for $lower: ${e.message}")
         }
         if (dohCache.size > 600) dohCache.clear()
         if (dohFailCache.size > 600) dohFailCache.clear()
@@ -211,45 +237,51 @@ class KissKH : MainAPI() {
         }
     }
 
-    // Idempotent: checks identity every time so the DNS is re-installed if CloudStream rebuilt
-    // app.baseClient after loadLinks / plugin reload.
+    // Idempotent: checks identity every time so the DNS/timeouts are re-installed if CloudStream
+    // rebuilt app.baseClient after loadLinks / plugin reload. Media segments are large (a 10s HLS
+    // chunk is ~1.2 MB) and the CDN is slow, so use generous connect/read timeouts for the player.
     private fun installDohDns() {
         synchronized(this) {
             runCatching {
                 val current = app.baseClient
-                if (current.dns !== dohDns) {
-                    app.baseClient = current.newBuilder().dns(dohDns).build()
-                    Log.i(TAG, "Installed DoH-first DNS on app.baseClient")
+                val needsDns = current.dns !== dohDns
+                val needsConnect = current.connectTimeoutMillis < MEDIA_CONNECT_TIMEOUT_MS
+                val needsRead = current.readTimeoutMillis < MEDIA_READ_TIMEOUT_MS
+                if (needsDns || needsConnect || needsRead) {
+                    app.baseClient = current.newBuilder()
+                        .dns(dohDns)
+                        .connectTimeout(
+                            maxOf(current.connectTimeoutMillis, MEDIA_CONNECT_TIMEOUT_MS).toLong(),
+                            TimeUnit.MILLISECONDS
+                        )
+                        .readTimeout(
+                            maxOf(current.readTimeoutMillis, MEDIA_READ_TIMEOUT_MS).toLong(),
+                            TimeUnit.MILLISECONDS
+                        )
+                        .build()
+                    Log.i(TAG, "Installed DoH-first DNS + media timeouts on app.baseClient")
                 }
             }.onFailure { Log.e(TAG, "Failed to install DoH DNS: ${it.message}") }
         }
     }
 
-    // Executes every player request (HLS playlists, segments, keys, mp4, subtitles and extracted
-    // third-party streams) through a client that always resolves with dohDns. Returning an
-    // interceptor also makes CS3IPlayer use OkHttpDataSource instead of CronetDataSource (which
-    // uses the system resolver only). Link source must equal this provider's name for
+    // CS3IPlayer builds its player client as app.baseClient.newBuilder().addInterceptor(this).build()
+    // right after calling getVideoInterceptor(), so app.baseClient already carries dohDns (installed
+    // above). Returning an interceptor makes CS3IPlayer use OkHttpDataSource instead of
+    // CronetDataSource (which uses the system resolver only). Letting chain.proceed() perform the
+    // request keeps ExoPlayer's Call cancellation, Range handling and HTTP connection reuse intact;
+    // proxying through a second OkHttpClient made seeks hang because the old segment download kept
+    // running after ExoPlayer cancelled the call. Link source must equal this provider's name for
     // CS3IPlayer's getApiFromNameNull(link.source) lookup to find us.
-    private val videoTransportClient by lazy {
-        OkHttpClient.Builder()
-            .dns(dohDns)
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
-
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
         installDohDns()
         return Interceptor { chain ->
             val request = chain.request()
             val kind = subtitleCryptoKind(request.url)
             if (kind != null) {
-                return@Interceptor interceptEncryptedSubtitle(request, kind)
+                return@Interceptor interceptEncryptedSubtitle(chain, request, kind)
             }
-            videoTransportClient.newCall(request).execute()
+            chain.proceed(request)
         }
     }
 
@@ -269,8 +301,12 @@ class KissKH : MainAPI() {
         }
     }
 
-    private fun interceptEncryptedSubtitle(request: Request, kind: String): okhttp3.Response {
-        val response = videoTransportClient.newCall(request).execute()
+    private fun interceptEncryptedSubtitle(
+        chain: Interceptor.Chain,
+        request: Request,
+        kind: String
+    ): okhttp3.Response {
+        val response = chain.proceed(request)
         if (!response.isSuccessful) return response
         val text = response.body.string()
         if (text.isNullOrEmpty()) {
@@ -852,6 +888,9 @@ class KissKH : MainAPI() {
         private const val CACHE_LIMIT = 100
         private const val DOH_CACHE_MS = 5 * 60 * 1000L
         private const val DOH_FAIL_CACHE_MS = 15 * 1000L
+        private const val DOH_RACE_TIMEOUT_MS = 4500L
+        private const val MEDIA_CONNECT_TIMEOUT_MS = 15_000
+        private const val MEDIA_READ_TIMEOUT_MS = 45_000
         private const val API_ATTEMPTS = 3
         private const val THIRD_PARTY_TIMEOUT_MS = 15_000L
 
