@@ -668,14 +668,14 @@
     {
         "url": "https://raw.githubusercontent.com/OtakuArab/re-3arabi/builds/MoviesMod.cs3",
         "status": 1,
-        "version": 18,
+        "version": 19,
         "name": "MoviesMod",
         "internalName": "MoviesMod",
         "authors": [
             "OtakuArab"
         ],
         "description": "MoviesMod - أفلام ومسلسلات هندية وبوليوود وويب سيرفرات بجودات متعددة",
-        "fileSize": 178833,
+        "fileSize": 194585,
         "repositoryUrl": "https://github.com/OtakuArab/re-3arabi",
         "language": "en",
         "tvTypes": [
@@ -684,7 +684,7 @@
         ],
         "iconUrl": "https://moviesmod.ceo/wp-content/uploads/2024/06/favicon-3-200x200.png",
         "apiVersion": 1,
-        "fileHash": "sha256-e3aa51ea742a3842ae9b334ad762a752cdd1decd6bd3fa7116098c0c386ffd4e"
+        "fileHash": "sha256-1121cf467b346e9a9fd4be3ebf04e78f76334118ff15e96815bb18edad8eb64b"
     },
     {
         "url": "https://raw.githubusercontent.com/OtakuArab/re-3arabi/builds/MyCimaProvider.cs3",
