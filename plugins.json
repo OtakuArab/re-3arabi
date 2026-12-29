@@ -582,14 +582,14 @@
     {
         "url": "https://raw.githubusercontent.com/OtakuArab/re-3arabi/builds/KissKH.cs3",
         "status": 1,
-        "version": 2,
+        "version": 3,
         "name": "KissKH",
         "internalName": "KissKH",
         "authors": [
             "OtakuArab"
         ],
         "description": "KissKH - أفلام ومسلسلات وأنمي آسيوية مترجمة مع سيرفرات مشاهدة وترجمات متعددة",
-        "fileSize": 44173,
+        "fileSize": 44396,
         "repositoryUrl": "https://github.com/OtakuArab/re-3arabi",
         "language": "en",
         "tvTypes": [
@@ -600,7 +600,7 @@
         ],
         "iconUrl": "https://www.google.com/s2/favicons?domain=kisskh.co&sz=256",
         "apiVersion": 1,
-        "fileHash": "sha256-8e92fc681459cbd8586358d421646e9536e5021b363b1945c5105643ed680005"
+        "fileHash": "sha256-ad4386e3f32c6f2cc10f10cb81eb6941758c3a11dd8dd5c496c1326cb0a66c5d"
     },
     {
         "url": "https://raw.githubusercontent.com/OtakuArab/re-3arabi/builds/Krmzy.cs3",
