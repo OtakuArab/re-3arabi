@@ -41,7 +41,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class Ashiq : MainAPI() {
-    override var mainUrl = "https://3ashiq.com"
+    override var mainUrl = "https://3isko.com"
     override var name = "3ashiq | قصة عشق"
     override val hasMainPage = true
     override var lang = "ar"
@@ -67,7 +67,7 @@ class Ashiq : MainAPI() {
         private val M3U8_REGEX = Regex("""https?://[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*""", RegexOption.IGNORE_CASE)
         private val MP4_REGEX = Regex("""https?://[^"'\s<>\\]+\.mp4[^"'\s<>\\]*""", RegexOption.IGNORE_CASE)
         private val FILE_REGEX = Regex("""file\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-        private val EMBED_LINK_REGEX = Regex("""https?://3ashiq\.com/embed/[^"'\s<>\\]+""")
+        private val EMBED_LINK_REGEX = Regex("""https?://(?:3ashiq|3isko)\.com/embed/[^"'\s<>\\]+""")
         private val DM_REGEX = Regex("""(?:dailymotion\.com/(?:embed/)?video/|dai\.ly/)([A-Za-z0-9]+)""")
         private val RESOLUTION_REGEX = Regex("""RESOLUTION=(\d+)x(\d+)""")
         private val NAME_REGEX = Regex("""NAME="([^"]+)"""")
@@ -457,9 +457,39 @@ class Ashiq : MainAPI() {
         if (html == null) return newHomePageResponse(request.name, emptyList(), false)
         val doc = Jsoup.parse(html, mainUrl)
         val cards = doc.select("article.ep-card")
-        // "أحدث الحلقات" تعرض بطاقة المسلسل الواحدة التي تجمع كل حلقاته (كسلوك البحث),
-        // بحيث لا تكرر المسلسل نفسه بكل حلقاته في الصفحة الرئيسية.
-        val items = cardsToSearchResponses(cards)
+        // Group episode cards by series title locally (one card per series, in the order the
+        // series first appears) instead of fetching every series page: "أحدث الحلقات" pages
+        // contain 28 episodes of a few series, and resolving each one over the network made the
+        // home screen take 10-25 seconds. Each grouped card keeps the first (newest) episode URL;
+        // load() resolves the canonical series page when the card is opened.
+        val episodeGroups = linkedMapOf<String, SearchResponse>()
+        val otherCards = mutableListOf<SearchResponse>()
+        for (card in cards) {
+            val link = card.selectFirst("a[href]") ?: continue
+            val rawHref = link.attr("href").trim()
+            if (rawHref.isBlank()) continue
+            val href = fixUrl(rawHref)
+            if (!href.contains("/watch/episodes/")) {
+                card.toSearchResponse()?.let { otherCards.add(it) }
+                continue
+            }
+            val rawTitle = link.attr("title").trim().ifBlank {
+                card.selectFirst(".ep-info, .ep-title, h2, h3")?.text()?.trim().orEmpty()
+            }.ifBlank {
+                card.selectFirst("img[alt]")?.attr("alt")?.trim().orEmpty()
+            }
+            if (rawTitle.isBlank()) continue
+            val seriesTitle = cleanSeriesFallbackTitle(rawTitle)
+            val key = seriesTitle.lowercase(Locale.US)
+            if (episodeGroups.containsKey(key)) continue
+            val poster = card.selectFirst("img")?.let { bestImageSource(it) }?.let { fixUrl(it) }
+            episodeGroups[key] = newTvSeriesSearchResponse(seriesTitle, href, TvType.TvSeries) {
+                this.posterUrl = poster
+            }
+        }
+        val items = ArrayList<SearchResponse>(episodeGroups.size + otherCards.size)
+        items.addAll(episodeGroups.values)
+        items.addAll(otherCards)
         return newHomePageResponse(request.name, items, items.isNotEmpty())
     }
 
@@ -490,7 +520,18 @@ class Ashiq : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val html = fetchHtml(url) ?: throw Exception("تعذر تحميل الصفحة: $url")
+        // Home rail cards are grouped by series title and carry their newest episode URL;
+        // resolve the canonical series page from that episode when the card is opened.
+        var targetUrl = url
+        if (url.contains("/watch/episodes/")) {
+            val episodeHtml = fetchHtml(url) ?: throw Exception("تعذر تحميل الصفحة: $url")
+            val episodeDoc = Jsoup.parse(episodeHtml, url)
+            val seriesLink = episodeDoc.selectFirst("div.hero-info a[href*=\"/watch/tvshows/\"]")
+                ?: episodeDoc.selectFirst("a[href*=\"/watch/tvshows/\"]:not(.btn-secondary)")
+            val seriesHref = seriesLink?.attr("href")?.trim()?.takeIf { it.isNotBlank() }
+            if (seriesHref != null) targetUrl = fixUrl(seriesHref.substringBefore("#"))
+        }
+        val html = fetchHtml(targetUrl) ?: throw Exception("تعذر تحميل الصفحة: $targetUrl")
         val doc = Jsoup.parse(html, mainUrl)
         val ogTitle = doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
             ?.substringBefore(" - قصة عشق")?.trim()?.takeIf { it.isNotBlank() }
@@ -505,7 +546,7 @@ class Ashiq : MainAPI() {
             .filter { it.isNotBlank() && !it.contains("جميع") }
         val year = YEAR_REGEX.find(title)?.value?.toIntOrNull()
 
-        if (url.contains("/watch/tvshows/")) {
+        if (targetUrl.contains("/watch/tvshows/")) {
             val episodes = doc.select("a.ep-tile[href]")
                 .mapNotNull { tile ->
                     val href = fixUrl(tile.attr("href").trim())
@@ -536,7 +577,7 @@ class Ashiq : MainAPI() {
                         this.posterUrl = poster
                     }
                 }
-            return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+            return newTvSeriesLoadResponse(title, targetUrl, TvType.TvSeries, episodes) {
                 this.posterUrl = poster
                 this.plot = plot
                 this.tags = genres
@@ -811,16 +852,17 @@ class Ashiq : MainAPI() {
         serverLabel: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val siteEncoded = URLEncoder.encode(mainUrl, "UTF-8")
         val metaUrl = "https://www.dailymotion.com/player/metadata/video/$videoId" +
-            "?embedder=https%3A%2F%2F3ashiq.com&referrer=https%3A%2F%2F3ashiq.com%2F"
+            "?embedder=$siteEncoded&referrer=$siteEncoded%2F"
         val body = runCatching {
             app.get(
                 metaUrl,
                 headers = baseHeaders() + mapOf(
                     "Accept" to "application/json",
-                    "Referer" to "https://3ashiq.com/"
+                    "Referer" to "$mainUrl/"
                 ),
-                referer = "https://3ashiq.com/",
+                referer = "$mainUrl/",
                 timeout = 30
             ).text
         }.getOrNull() ?: return false
