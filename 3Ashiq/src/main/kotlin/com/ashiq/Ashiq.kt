@@ -23,11 +23,22 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.delay
+import okhttp3.Call
+import okhttp3.Dns
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import java.net.InetAddress
 import java.net.URI
 import java.net.URLEncoder
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class Ashiq : MainAPI() {
     override var mainUrl = "https://3ashiq.com"
@@ -53,10 +64,6 @@ class Ashiq : MainAPI() {
         private const val TAG = "3Ashiq"
         private const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        private val PACKER_REGEX = Regex(
-            """eval\(function\(p,a,c,k,e,d\)\{.*?\}\('((?:[^'\\]|\\.)*)',(\d+),(\d+),'((?:[^'\\]|\\.)*)'\.split\('\|'\)""",
-            RegexOption.DOT_MATCHES_ALL
-        )
         private val M3U8_REGEX = Regex("""https?://[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*""", RegexOption.IGNORE_CASE)
         private val MP4_REGEX = Regex("""https?://[^"'\s<>\\]+\.mp4[^"'\s<>\\]*""", RegexOption.IGNORE_CASE)
         private val FILE_REGEX = Regex("""file\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
@@ -86,6 +93,131 @@ class Ashiq : MainAPI() {
         private val YEAR_REGEX = Regex("""\b(19|20)\d{2}\b""")
         private val EP_NUM_REGEX = Regex("""(?i)(?:episode|episode-|ep-)(\d+)""")
         private val TOKEN_REGEX = Regex("""\b[0-9A-Za-z]+\b""")
+        private val IPV4_REGEX = Regex("""^\d{1,3}(?:\.\d{1,3}){3}$""")
+
+        private const val DOH_CACHE_MS = 10 * 60 * 1000L
+        private const val DOH_FAIL_CACHE_MS = 30 * 1000L
+        private const val DOH_RACE_TIMEOUT_MS = 4500L
+        private const val MEDIA_CONNECT_TIMEOUT_MS = 15_000
+        private const val MEDIA_READ_TIMEOUT_MS = 45_000
+
+        // The streams (grzcdn.com, mwdy.club, dailymotion CDNs, ukrcdn) are resolved through
+        // Cloudflare DoH first, then the system resolver. On some networks these CDN hosts fail to
+        // resolve while the site itself (Cloudflare) works, which shows up in the player as
+        // "error 2001" (network connection failed).
+        private val dohBootstrapIps = listOf(
+            "104.18.54.45", "104.18.50.34", "104.16.0.1", "104.21.0.1",
+            "1.1.1.1", "1.0.0.1", "104.16.248.249", "104.16.249.249"
+        )
+        private val googleDohIps = listOf("8.8.8.8", "8.8.4.4")
+        private val dohIpClients = ConcurrentHashMap<String, OkHttpClient>()
+        private val dohCache = ConcurrentHashMap<String, Pair<List<InetAddress>, Long>>()
+        private val dohFailCache = ConcurrentHashMap<String, Long>()
+
+        private fun dohClientFor(ip: String): OkHttpClient = dohIpClients.getOrPut(ip) {
+            val pinnedDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByName(ip))
+            }
+            OkHttpClient.Builder()
+                .dns(pinnedDns)
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(3, TimeUnit.SECONDS)
+                .callTimeout(4, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+                .build()
+        }
+
+        private fun parseDohIps(text: String): List<InetAddress> {
+            val json = runCatching { JSONObject(text) }.getOrNull() ?: return emptyList()
+            val answers = json.optJSONArray("Answer") ?: return emptyList()
+            val out = LinkedHashSet<String>()
+            for (i in 0 until answers.length()) {
+                val item = answers.optJSONObject(i) ?: continue
+                if (item.optInt("type", 0) != 1) continue
+                val data = item.optString("data").trim()
+                if (IPV4_REGEX.matches(data)) out.add(data)
+            }
+            return out.mapNotNull { ip -> runCatching { InetAddress.getByName(ip) }.getOrNull() }
+        }
+
+        private fun raceDoh(urls: List<String>, ips: List<String>): List<InetAddress> {
+            val requests = urls.map { url ->
+                Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/dns-json")
+                    .header("User-Agent", UA)
+                    .build()
+            }
+            val winner = AtomicReference<List<InetAddress>?>(null)
+            val done = CountDownLatch(1)
+            val calls = java.util.Collections.synchronizedList(ArrayList<Call>())
+            for (request in requests) {
+                for (ip in ips) {
+                    Thread {
+                        val call = dohClientFor(ip).newCall(request)
+                        calls.add(call)
+                        try {
+                            val parsed = call.execute().use { response ->
+                                if (!response.isSuccessful) emptyList()
+                                else parseDohIps(response.body.string())
+                            }
+                            if (parsed.isNotEmpty() && winner.compareAndSet(null, parsed)) done.countDown()
+                        } catch (_: Throwable) {
+                        }
+                    }.apply {
+                        isDaemon = true
+                        name = "3ashiq-doh"
+                        start()
+                    }
+                }
+            }
+            runCatching { done.await(DOH_RACE_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+            val result = winner.get().orEmpty()
+            synchronized(calls) { calls.forEach { runCatching { it.cancel() } } }
+            return result
+        }
+
+        private fun dohLookup(hostname: String): List<InetAddress> {
+            val lower = hostname.trim().lowercase(Locale.US).trimEnd('.')
+            if (lower.isBlank()) return emptyList()
+            val now = System.currentTimeMillis()
+            dohCache[lower]?.let { (ips, savedAt) ->
+                if (now - savedAt < DOH_CACHE_MS) return ips
+            }
+            dohFailCache[lower]?.let { savedAt ->
+                if (now - savedAt < DOH_FAIL_CACHE_MS) return emptyList()
+            }
+            val query = runCatching { URLEncoder.encode(lower, "UTF-8") }.getOrDefault(lower)
+            val cfUrls = listOf("https://cloudflare-dns.com/dns-query?name=$query&type=A")
+            val googleUrls = listOf("https://dns.google/resolve?name=$query&type=A")
+            var resolved: List<InetAddress> = emptyList()
+            try {
+                resolved = raceDoh(cfUrls, dohBootstrapIps)
+                if (resolved.isEmpty()) {
+                    Log.d(TAG, "DoH race had no Cloudflare answer for $lower, trying Google DoH")
+                    resolved = raceDoh(googleUrls, googleDohIps)
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "DoH failed for $lower: ${e.message}")
+            }
+            if (dohCache.size > 600) dohCache.clear()
+            if (dohFailCache.size > 600) dohFailCache.clear()
+            if (resolved.isNotEmpty()) {
+                dohCache[lower] = resolved to now
+            } else {
+                dohFailCache[lower] = now
+            }
+            return resolved
+        }
+
+        private val dohDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val resolved = dohLookup(hostname)
+                if (resolved.isNotEmpty()) return resolved
+                return Dns.SYSTEM.lookup(hostname)
+            }
+        }
     }
 
     private fun baseHeaders(): Map<String, String> = mapOf(
@@ -93,12 +225,46 @@ class Ashiq : MainAPI() {
         "Accept-Language" to "ar,en;q=0.9"
     )
 
+    // Idempotent: CS3IPlayer builds its player client from app.baseClient right after calling
+    // getVideoInterceptor(), so installing the DoH resolver and media timeouts here makes the
+    // player use DoH + OkHttpDataSource instead of Cronet's system resolver.
+    private fun installDohDns() {
+        synchronized(this) {
+            runCatching {
+                val current = app.baseClient
+                val needsDns = current.dns !== dohDns
+                val needsConnect = current.connectTimeoutMillis < MEDIA_CONNECT_TIMEOUT_MS
+                val needsRead = current.readTimeoutMillis < MEDIA_READ_TIMEOUT_MS
+                if (needsDns || needsConnect || needsRead) {
+                    app.baseClient = current.newBuilder()
+                        .dns(dohDns)
+                        .connectTimeout(
+                            maxOf(current.connectTimeoutMillis, MEDIA_CONNECT_TIMEOUT_MS).toLong(),
+                            TimeUnit.MILLISECONDS
+                        )
+                        .readTimeout(
+                            maxOf(current.readTimeoutMillis, MEDIA_READ_TIMEOUT_MS).toLong(),
+                            TimeUnit.MILLISECONDS
+                        )
+                        .build()
+                    Log.i(TAG, "Installed DoH DNS + media timeouts on app.baseClient")
+                }
+            }.onFailure { Log.e(TAG, "Failed to install DoH DNS: ${it.message}") }
+        }
+    }
+
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
+        installDohDns()
+        return Interceptor { chain -> chain.proceed(chain.request()) }
+    }
+
     private suspend fun fetchHtml(
         url: String,
         referer: String? = null,
         extraHeaders: Map<String, String> = emptyMap(),
         allowRedirects: Boolean = true
     ): String? {
+        installDohDns()
         var lastError: Exception? = null
         var lastCode = 0
         for (attempt in 0 until 3) {
@@ -123,6 +289,7 @@ class Ashiq : MainAPI() {
     }
 
     private suspend fun fetchWatchPage(watchUrl: String): Pair<String, String?>? {
+        installDohDns()
         var lastError: Exception? = null
         var lastCode = 0
         for (attempt in 0 until 3) {
@@ -413,6 +580,7 @@ class Ashiq : MainAPI() {
     ): Boolean {
         val watchUrl = data.trim()
         if (watchUrl.isBlank()) return false
+        installDohDns()
         val watch = fetchWatchPage(watchUrl) ?: return false
         val watchHtml = watch.first
         val seePass = watch.second
@@ -769,14 +937,58 @@ class Ashiq : MainAPI() {
         return true
     }
 
+    private fun readJsString(s: String, quoteIndex: Int): Pair<String, Int>? {
+        if (quoteIndex >= s.length) return null
+        val quote = s[quoteIndex]
+        if (quote != '\'' && quote != '"') return null
+        val sb = StringBuilder()
+        var i = quoteIndex + 1
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '\\' && i + 1 < s.length) {
+                sb.append(c).append(s[i + 1])
+                i += 2
+                continue
+            }
+            if (c == quote) return sb.toString() to (i + 1)
+            sb.append(c)
+            i++
+        }
+        return null
+    }
+
     private fun unpackDeanEdwards(html: String): String? {
-        val match = PACKER_REGEX.find(html) ?: return null
-        val packed = unescapeJs(match.groupValues[1])
-        val base = match.groupValues[2].toIntOrNull() ?: return null
-        val words = unescapeJs(match.groupValues[4]).split("|")
+        val marker = "eval(function(p,a,c,k,e,d)"
+        val start = html.indexOf(marker)
+        if (start < 0) return null
+        val call = html.indexOf("}('", start)
+        if (call < 0) return null
+        val (rawPacked, afterPacked) = readJsString(html, call + 2) ?: return null
+        var i = afterPacked
+        while (i < html.length && html[i].isWhitespace()) i++
+        if (i >= html.length || html[i] != ',') return null
+        i++
+        while (i < html.length && html[i].isWhitespace()) i++
+        val baseStart = i
+        while (i < html.length && html[i].isDigit()) i++
+        val base = html.substring(baseStart, i).toIntOrNull() ?: return null
+        while (i < html.length && html[i].isWhitespace()) i++
+        if (i >= html.length || html[i] != ',') return null
+        i++
+        while (i < html.length && html[i].isWhitespace()) i++
+        val countStart = i
+        while (i < html.length && html[i].isDigit()) i++
+        if (i == countStart) return null
+        while (i < html.length && html[i].isWhitespace()) i++
+        if (i >= html.length || html[i] != ',') return null
+        i++
+        while (i < html.length && html[i].isWhitespace()) i++
+        val (rawWords, _) = readJsString(html, i) ?: return null
+        val packed = unescapeJs(rawPacked)
+        val words = unescapeJs(rawWords).split("|")
         return TOKEN_REGEX.replace(packed) { m ->
             val token = m.value
-            val index = token.toIntOrNull(base)
+            val index = if (base in 2..36) token.toIntOrNull(base) else null
             if (index != null && index in words.indices && words[index].isNotEmpty()) words[index] else token
         }
     }
@@ -842,8 +1054,12 @@ class Ashiq : MainAPI() {
         val finalHeaders = mutableMapOf("User-Agent" to UA)
         if (!referer.isNullOrBlank()) finalHeaders["Referer"] = referer
         finalHeaders.putAll(headers)
+        // link.source must equal this provider's name so CS3IPlayer's getApiFromNameNull(link.source)
+        // finds us and calls getVideoInterceptor() (DoH DNS + OkHttpDataSource with longer timeouts).
+        // The visible server label stays in link.name.
+        val providerName = name
         callback(newExtractorLink(
-            source = "3ashiq · $server [$mode] [$badge]",
+            source = providerName,
             name = "$server · [$mode] [$badge]",
             url = cleanUrl,
             type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
