@@ -558,7 +558,9 @@ class KissKH : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         installDohDns()
-        val epId = data.trim().toLongOrNull() ?: return false
+        // newEpisode()/newMovieLoadResponse() resolve the stored data string against mainUrl,
+        // so the episode id arrives as "https://kisskh.co/231280" instead of "231280".
+        val epId = episodeIdFromData(data) ?: return false
         val payload = getEpisodePayload(epId) ?: return false
 
         try {
@@ -792,6 +794,15 @@ class KissKH : MainAPI() {
     }
 
     private fun dramaUrl(id: Long): String = "$SITE_URL/drama/$id"
+
+    private fun episodeIdFromData(data: String): Long? {
+        val trimmed = data.trim()
+        if (trimmed.isEmpty()) return null
+        trimmed.toLongOrNull()?.let { return it }
+        val lastSegment = trimmed.substringAfterLast('/').substringBefore('?').substringBefore('#')
+        lastSegment.toLongOrNull()?.let { return it }
+        return Regex("""(\d+)""").findAll(trimmed).lastOrNull()?.groupValues?.getOrNull(1)?.toLongOrNull()
+    }
 
     private fun dramaIdFromUrl(url: String): Long? {
         val trimmed = url.trim()
