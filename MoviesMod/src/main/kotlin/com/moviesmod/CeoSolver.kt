@@ -11,13 +11,16 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import org.json.JSONTokener
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
 data class CeoSolverResult(
     val finalUrl: String,
     val cookies: String?,
-    val userAgent: String?
+    val userAgent: String?,
+    // Full page HTML rendered by the WebView when captureHtml was requested.
+    val html: String? = null
 )
 
 /**
@@ -60,7 +63,21 @@ object CeoSolver {
         })();
     """.trimIndent()
 
-    suspend fun solve(activity: Activity?, initialUrl: String, timeoutMs: Long = 35_000L): CeoSolverResult? {
+    private const val HTML_JS =
+        "(function(){try{return document.documentElement.outerHTML;}catch(e){return null;}})()"
+
+    // evaluateJavascript hands back a JSON-encoded value; decode it to the raw HTML string.
+    private fun decodeJsString(raw: String?): String? {
+        if (raw.isNullOrBlank() || raw == "null") return null
+        return runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
+    }
+
+    suspend fun solve(
+        activity: Activity?,
+        initialUrl: String,
+        timeoutMs: Long = 35_000L,
+        captureHtml: Boolean = false
+    ): CeoSolverResult? {
         if (activity == null || activity.isFinishing) return null
         return suspendCoroutine { cont ->
             val main = Handler(Looper.getMainLooper())
@@ -99,22 +116,56 @@ object CeoSolver {
                 var polling = false
                 var lastClickAt = 0L
 
-                fun finish(reason: String) {
-                    if (finished) return
-                    finished = true
+                fun complete(reason: String, html: String?) {
                     val finalUrl = runCatching { webView.url }.getOrNull() ?: initialUrl
                     val cookies = runCatching {
                         cookieManager.flush()
                         cookieManager.getCookie(finalUrl) ?: cookieManager.getCookie(initialUrl)
                     }.getOrNull()
-                    Log.i(TAG, "solver finished ($reason): $finalUrl cookies=${!cookies.isNullOrBlank()}")
+                    Log.i(TAG, "solver finished ($reason): $finalUrl cookies=${!cookies.isNullOrBlank()} html=${html?.length ?: 0}")
                     main.removeCallbacksAndMessages(null)
                     runCatching {
                         rootView.removeView(webView)
                         webView.stopLoading()
                         webView.destroy()
                     }
-                    cont.resume(CeoSolverResult(finalUrl, cookies, userAgent))
+                    cont.resume(CeoSolverResult(finalUrl, cookies, userAgent, html))
+                }
+
+                fun finish(reason: String) {
+                    if (finished) return
+                    finished = true
+                    main.removeCallbacksAndMessages(null)
+                    if (!captureHtml) {
+                        complete(reason, null)
+                        return
+                    }
+                    // Read the final DOM before tearing the WebView down; some pages (the /search/
+                    // results) are only reachable inside the WebView that solved the challenge.
+                    var done = false
+                    val fallback = Runnable {
+                        if (!done) {
+                            done = true
+                            complete(reason, null)
+                        }
+                    }
+                    main.postDelayed(fallback, 2_000L)
+                    runCatching {
+                        webView.evaluateJavascript(HTML_JS) { raw ->
+                            main.post {
+                                if (done) return@post
+                                done = true
+                                main.removeCallbacks(fallback)
+                                complete(reason, decodeJsString(raw))
+                            }
+                        }
+                    }.onFailure {
+                        if (!done) {
+                            done = true
+                            main.removeCallbacks(fallback)
+                            complete(reason, null)
+                        }
+                    }
                 }
 
                 fun tap(x: Float, y: Float) {

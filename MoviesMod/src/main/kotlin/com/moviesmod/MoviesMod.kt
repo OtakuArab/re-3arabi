@@ -842,26 +842,43 @@ class MoviesMod : MainAPI() {
             sample.contains("checking your browser")
     }
 
+    // Solves the Cloudflare challenge for `url` in the attached WebView (single-flight).
+    // With captureHtml the page rendered by the WebView is also parsed: the /search/ results are
+    // protected by a WAF rule that plain HTTP requests (even with a valid cf_clearance) cannot pass.
+    // Cookies are snapshotted first and restored if the bypass fails, so a working article session
+    // is never destroyed by a search or a failed challenge.
     private suspend fun fetchCeoViaWebView(
         url: String,
         referer: String?,
-        force: Boolean = false
+        force: Boolean = false,
+        captureHtml: Boolean = false
     ): Document? {
         val lockResult = ceoBypassLock.withLock {
             // A concurrent request may have refreshed the cookie while this one was waiting.
-            val warmed = ceoDocOrNull(ceoDirectGet(url, referer, priority = true))
-            if (warmed != null) return@withLock CeoDocResult(warmed)
+            if (!captureHtml) {
+                val warmed = ceoDocOrNull(ceoDirectGet(url, referer, priority = true))
+                if (warmed != null) return@withLock CeoDocResult(warmed)
+            }
             if (!force && System.currentTimeMillis() - lastCeoBypassFailureAt < CEO_BYPASS_BACKOFF_MS) {
                 return@withLock CeoDocResult(failed = true)
             }
-            val snapshot = snapshotCeoCookie(url)
-            Log.i(TAG, "ceo: solving Cloudflare challenge for $url")
+            val snapshot = snapshotCeoCookie("$CEO_URL/")
+            Log.i(TAG, "ceo: solving Cloudflare challenge for $url (captureHtml=$captureHtml)")
             val solved = runCatching {
-                CeoSolver.solve(CommonActivity.activity, url, CEO_WEBVIEW_TIMEOUT_MS)
+                CeoSolver.solve(CommonActivity.activity, url, CEO_WEBVIEW_TIMEOUT_MS, captureHtml)
             }.onFailure { Log.e(TAG, "ceo webview solver failed: $url (${it.message})") }.getOrNull()
             solved?.userAgent?.takeIf { it.isNotBlank() }?.let { ceoSolvedUserAgent = it }
+            var doc: Document? = null
+            val rendered = solved?.html
+            if (captureHtml && !rendered.isNullOrBlank()) {
+                val baseUrl = solved.finalUrl.ifBlank { url }
+                doc = runCatching { Jsoup.parse(rendered, baseUrl) }.getOrNull()
+                    ?.takeIf { !isCloudflareChallenge(it) }
+            }
             // Read the page again with the cookies the WebView collected.
-            var doc = ceoDocOrNull(ceoDirectGet(url, referer, priority = true))
+            if (doc == null) {
+                doc = ceoDocOrNull(ceoDirectGet(url, referer, priority = true))
+            }
             if (doc == null) {
                 val finalUrl = solved?.finalUrl
                 if (!finalUrl.isNullOrBlank() && finalUrl != url) {
@@ -875,7 +892,7 @@ class MoviesMod : MainAPI() {
                 return@withLock CeoDocResult(doc)
             }
             // Never leave the session without its previous cookies after a failed bypass attempt.
-            restoreCeoCookie(url, snapshot)
+            restoreCeoCookie("$CEO_URL/", snapshot)
             lastCeoBypassFailureAt = System.currentTimeMillis()
             CeoDocResult(failed = true)
         }
@@ -1207,15 +1224,7 @@ class MoviesMod : MainAPI() {
         }.distinctBy { it.response.url }
     }
 
-    private suspend fun fetchCeoSearch(query: String): List<RawSearchItem> {
-        val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
-        // /search/ is guarded by a stricter Cloudflare challenge than the home, category and article
-        // pages. Never clear cf_clearance or open a WebView for a search: a failed search must not
-        // destroy the working article session (search() falls back to the mirrors instead).
-        val res = ceoDirectGet("$CEO_URL/?s=$encoded", "$CEO_URL/", priority = true) ?: return emptyList()
-        if (res.code !in 200..299) return emptyList()
-        val document = runCatching { Jsoup.parse(res.text, res.url) }.getOrNull() ?: return emptyList()
-        if (isCloudflareChallenge(document)) return emptyList()
+    private fun parseCeoSearchDocument(document: Document): List<RawSearchItem> {
         return document.select("article.latestPost").mapNotNull { el ->
             val link = el.selectFirst("h2.title a[href], h2 a[href], a.post-image[href], a[href]") ?: return@mapNotNull null
             val rawTitle = link.attr("title").trim()
@@ -1225,6 +1234,31 @@ class MoviesMod : MainAPI() {
             val response = el.toCeoSearchResponse() ?: return@mapNotNull null
             RawSearchItem(response, rawTitle.lowercase())
         }.distinctBy { it.response.url }
+    }
+
+    private suspend fun fetchCeoSearch(query: String): List<RawSearchItem> {
+        val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+        // Plain request first: some queries/edges let it through. When Cloudflare challenges the
+        // search path, return empty without touching cookies or the WebView;
+        // fetchCeoSearchViaWebView handles that case non-destructively.
+        val res = ceoDirectGet("$CEO_URL/?s=$encoded", "$CEO_URL/", priority = true) ?: return emptyList()
+        if (res.code !in 200..299) return emptyList()
+        val document = runCatching { Jsoup.parse(res.text, res.url) }.getOrNull() ?: return emptyList()
+        if (isCloudflareChallenge(document)) return emptyList()
+        return parseCeoSearchDocument(document)
+    }
+
+    // moviesmod.ceo search is protected by a Cloudflare WAF managed challenge that a valid
+    // cf_clearance does not bypass for plain HTTP requests. Load the search URL in the attached
+    // WebView, solve the challenge there, and parse the results page the WebView rendered.
+    private suspend fun fetchCeoSearchViaWebView(query: String): List<RawSearchItem> {
+        val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+        val document = fetchCeoViaWebView(
+            url = "$CEO_URL/search/$encoded",
+            referer = "$CEO_URL/",
+            captureHtml = true
+        ) ?: return emptyList()
+        return parseCeoSearchDocument(document)
     }
 
     private suspend fun tokenSearch(
@@ -1258,11 +1292,16 @@ class MoviesMod : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isBlank()) return emptyList()
-        // 1) moviesmod.ceo is the real live site, so search it first.
+        // 1) moviesmod.ceo is the real live site, so search it first: plain request, then the
+        //    attached-WebView flow when Cloudflare challenges the /search/ path.
         val ceoDirect = runCatching { fetchCeoSearch(q) }
             .onFailure { Log.e(TAG, "ceo search failed: ${it.message}") }
             .getOrDefault(emptyList())
         if (ceoDirect.isNotEmpty()) return ceoDirect.map { it.response }.distinctBy { it.url }
+        val ceoWebView = runCatching { fetchCeoSearchViaWebView(q) }
+            .onFailure { Log.e(TAG, "ceo webview search failed: ${it.message}") }
+            .getOrDefault(emptyList())
+        if (ceoWebView.isNotEmpty()) return ceoWebView.map { it.response }.distinctBy { it.url }
         // 2) moviesmod.sbs mirror (plain HTTP, same catalogue)
         val sbsDirect = runCatching { fetchSbsSearch(q) }.getOrDefault(emptyList())
         if (sbsDirect.isNotEmpty()) return sbsDirect.map { it.response }.distinctBy { it.url }
