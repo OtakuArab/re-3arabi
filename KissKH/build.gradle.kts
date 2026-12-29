@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "KissKH - أفلام ومسلسلات وأنمي آسيوية مترجمة مع سيرفرات مشاهدة وترجمات متعددة"

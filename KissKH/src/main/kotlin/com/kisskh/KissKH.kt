@@ -538,7 +538,9 @@ class KissKH : MainAPI() {
                 this.posterUrl = poster
             }
         }
-        return newTvSeriesLoadResponse(title, url, listedType, episodes) {
+        // A title flagged as Movie on the site but carrying multiple episodes is a series.
+        val responseType = if (listedType == TvType.Anime) TvType.Anime else TvType.TvSeries
+        return newTvSeriesLoadResponse(title, url, responseType, episodes) {
             this.posterUrl = poster
             this.plot = plot
             this.year = year
@@ -680,7 +682,8 @@ class KissKH : MainAPI() {
         for (entry in entries) {
             val url = normalizeMediaUrl(entry.src)
             if (url.isBlank() || !seen.add(url)) continue
-            val lang = entry.label.trim().ifBlank { languageName(entry.land) }
+            val mapped = LANGUAGE_NAMES[entry.land.trim().lowercase(Locale.US)]
+            val lang = mapped ?: entry.label.trim().ifBlank { languageName(entry.land) }
             subtitleCallback(newSubtitleFile(lang, url) {
                 this.headers = mediaHeaders()
             })
