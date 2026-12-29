@@ -2,19 +2,22 @@ package com.moviesmod
 
 import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.WebSettings
+import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.MovieLoadResponse
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.fixUrl
 import com.lagradost.cloudstream3.mainPageOf
-import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
@@ -97,13 +100,15 @@ class MoviesMod : MainAPI() {
         "year/2024/" to "أفلام 2024"
     )
 
-    private val cloudflareKiller by lazy { CloudflareKiller() }
-    private val cfInterceptor: Interceptor get() = cloudflareKiller
     private val ceoBypassLock = Mutex()
     private val ceoDirectSemaphore = Semaphore(4)
 
     @Volatile
     private var lastCeoBypassFailureAt = 0L
+
+    // User-Agent of the WebView that solved the last challenge; cf_clearance is bound to it.
+    @Volatile
+    private var ceoSolvedUserAgent: String? = null
 
     // CloudStream 4.9.1 defaults video playback to CronetDataSource, which resolves hostnames
     // with the system resolver and ignores the DoH fallback installed on app.baseClient. Returning
@@ -590,6 +595,7 @@ class MoviesMod : MainAPI() {
         private const val MMDL_URL = "https://mmdl.fun"
         private const val CEO_RETRY_COOLDOWN_MS = 60 * 1000L
         private const val CEO_BYPASS_BACKOFF_MS = 45 * 1000L
+        private const val CEO_WEBVIEW_TIMEOUT_MS = 35_000L
         private const val MODPRO_CACHE_MS = 10 * 60 * 1000L
         private const val THENAUKRI_URL = "https://en.thenaukriadda.in"
         private const val DRIVESEED_URL = "https://driveseed.org"
@@ -666,6 +672,9 @@ class MoviesMod : MainAPI() {
         private val SIZE_REGEX = Regex("""(?i)(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|B)\b""")
         private val ARCHIVE_REGEX = Regex("""\.(?:zip|rar|7z)(?:\?|$)""", RegexOption.IGNORE_CASE)
         private val ARCHIVE_NAME_REGEX = Regex("""\.(zip|rar|7z)(?=$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+        private val SLUG_STOP_REGEX = Regex(
+            """(?i)\b(?:480p|540p|720p|1080p|1440p|2160p|4k|hdrip|webrip|web-dl|webdl|bluray|blu-ray|brrip|dvdrip|hdcam|camrip|hdts|telesync|hindi|english|tamil|telugu|malayalam|kannada|punjabi|bengali|dual|multi|audio|esubs|msub|subs|hevc|x264|x265|10bit|avc|aac|ddp|zip|batch)\b.*$"""
+        )
         private val SEARCH_TOKEN_REGEX = Regex("""[\p{L}\p{N}]+""")
         private val YEAR_WORD_REGEX = Regex("""^(?:19|20)\d{2}$""")
         private val SEARCH_STOP_WORDS = setOf(
@@ -712,9 +721,21 @@ class MoviesMod : MainAPI() {
 
     private val ceoClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .callTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    // Dedicated client for user-initiated page loads: its own dispatcher means a tapped article
+    // never waits behind the 24 home-tab requests, and a longer call timeout tolerates slow edges.
+    private val ceoLoadClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -728,43 +749,62 @@ class MoviesMod : MainAPI() {
             title.contains("لحظة")
     }
 
-    private fun ceoCookieHeaders(url: String): Map<String, String> {
+    private fun parseCookieHeader(raw: String?): Map<String, String> {
         val cookieMap = linkedMapOf<String, String>()
-        runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()?.let { raw ->
-            raw.split(';').forEach { part ->
-                val idx = part.indexOf('=')
-                if (idx > 0) {
-                    val name = part.substring(0, idx).trim()
-                    val value = part.substring(idx + 1).trim()
-                    if (name.isNotEmpty() && value.isNotEmpty()) cookieMap[name] = value
-                }
+        raw.orEmpty().split(';').forEach { part ->
+            val idx = part.indexOf('=')
+            if (idx > 0) {
+                val name = part.substring(0, idx).trim()
+                val value = part.substring(idx + 1).trim()
+                if (name.isNotEmpty() && value.isNotEmpty()) cookieMap[name] = value
             }
         }
-        runCatching { cloudflareKiller.savedCookies[hostOf(url)] }.getOrNull()?.let { saved ->
-            cookieMap.putAll(saved)
-        }
+        return cookieMap
+    }
+
+    // Reads the cookies straight from CookieManager (the WebView cookie jar) and never touches
+    // CloudflareKiller: constructing CloudflareKiller wipes CookieManager once, which used to throw
+    // away a persisted cf_clearance at the start of every session.
+    private fun ceoCookieHeaders(url: String): Map<String, String> {
+        val cookieMap = parseCookieHeader(runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull())
         if (cookieMap.isEmpty()) return emptyMap()
         val headers = linkedMapOf<String, String>()
         // cf_clearance is bound to the WebView user agent that solved the challenge.
-        runCatching { cloudflareKiller.getCookieHeaders(url) }.getOrNull()?.forEach { (name, value) ->
-            if (name.equals("user-agent", ignoreCase = true) && value.isNotBlank()) {
-                headers["User-Agent"] = value
-            }
-        }
+        webViewUserAgent()?.let { ua -> if (ua.isNotBlank()) headers["User-Agent"] = ua }
         headers["Cookie"] = cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
         return headers
     }
 
-    private fun clearCeoCookies() {
-        runCatching { cloudflareKiller.savedCookies.clear() }
-        runCatching { CookieManager.getInstance().removeAllCookies(null) }
+    private fun webViewUserAgent(): String? {
+        ceoSolvedUserAgent?.takeIf { it.isNotBlank() }?.let { return it }
+        val ctx = runCatching { CommonActivity.activity }.getOrNull() ?: return null
+        return runCatching { WebSettings.getDefaultUserAgent(ctx) }.getOrNull()?.takeIf { it.isNotBlank() }
     }
 
-    // Plain OkHttp client for moviesmod.ceo. It uses its own dispatcher so it never competes
+    private fun snapshotCeoCookie(url: String): String? =
+        runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    private fun restoreCeoCookie(url: String, snapshot: String?) {
+        if (snapshot.isNullOrBlank()) return
+        runCatching {
+            val cm = CookieManager.getInstance()
+            snapshot.split(';').forEach { part ->
+                val kv = part.trim()
+                if (kv.contains('=')) cm.setCookie(url, kv)
+            }
+            cm.flush()
+        }.onFailure { Log.e(TAG, "ceo cookie restore failed: ${it.message}") }
+    }
+
+    // Plain OkHttp clients for moviesmod.ceo. They use their own dispatchers so they never compete
     // with CloudflareKiller's internal call on app.baseClient (the old interceptor per-request
     // setup deadlocked when the 24 main page tabs hit Cloudflare at the same time).
-    private suspend fun ceoDirectGet(url: String, referer: String?): CeoHttpResponse? = withContext(Dispatchers.IO) {
-        ceoDirectSemaphore.withPermit {
+    private suspend fun ceoDirectGet(
+        url: String,
+        referer: String?,
+        priority: Boolean = false
+    ): CeoHttpResponse? {
+        suspend fun doGet(): CeoHttpResponse? = withContext(Dispatchers.IO) {
             runCatching {
                 val builder = Request.Builder()
                     .url(url)
@@ -773,7 +813,8 @@ class MoviesMod : MainAPI() {
                 val merged = baseHeaders() + ceoCookieHeaders(url)
                 for ((name, value) in merged) builder.header(name, value)
                 if (!referer.isNullOrBlank()) builder.header("Referer", referer)
-                ceoClient.newCall(builder.build()).execute().use { response ->
+                val client = if (priority) ceoLoadClient else ceoClient
+                client.newCall(builder.build()).execute().use { response ->
                     CeoHttpResponse(
                         code = response.code,
                         url = response.request.url.toString(),
@@ -782,6 +823,8 @@ class MoviesMod : MainAPI() {
                 }
             }.onFailure { Log.e(TAG, "ceo GET failed: $url (${it.message})") }.getOrNull()
         }
+        // Loads (user tapped an item) skip the semaphore so they never queue behind the home tabs.
+        return if (priority) doGet() else ceoDirectSemaphore.withPermit { doGet() }
     }
 
     private fun ceoDocOrNull(res: CeoHttpResponse?): Document? {
@@ -799,53 +842,66 @@ class MoviesMod : MainAPI() {
             sample.contains("checking your browser")
     }
 
-    private suspend fun fetchCeoViaWebView(url: String, referer: String?): Document? {
+    private suspend fun fetchCeoViaWebView(
+        url: String,
+        referer: String?,
+        force: Boolean = false
+    ): Document? {
         val lockResult = ceoBypassLock.withLock {
-            // A concurrent request may have solved/failed while this one was waiting.
-            val warmed = ceoDocOrNull(ceoDirectGet(url, referer))
+            // A concurrent request may have refreshed the cookie while this one was waiting.
+            val warmed = ceoDocOrNull(ceoDirectGet(url, referer, priority = true))
             if (warmed != null) return@withLock CeoDocResult(warmed)
-            if (System.currentTimeMillis() - lastCeoBypassFailureAt < CEO_BYPASS_BACKOFF_MS) {
+            if (!force && System.currentTimeMillis() - lastCeoBypassFailureAt < CEO_BYPASS_BACKOFF_MS) {
                 return@withLock CeoDocResult(failed = true)
             }
+            val snapshot = snapshotCeoCookie(url)
             Log.i(TAG, "ceo: solving Cloudflare challenge for $url")
-            val bypassed = runCatching {
-                app.get(
-                    url = url,
-                    headers = baseHeaders(),
-                    referer = referer,
-                    timeout = 60,
-                    interceptor = cfInterceptor
-                )
-            }.onFailure { Log.e(TAG, "ceo bypass failed: $url (${it.message})") }.getOrNull()
-            if (bypassed != null && bypassed.code in 200..299) {
-                val doc = runCatching { Jsoup.parse(bypassed.text, bypassed.url.ifBlank { url }) }.getOrNull()
-                if (doc != null && !isCloudflareChallenge(doc)) {
-                    lastCeoBypassFailureAt = 0L
-                    Log.i(TAG, "ceo: Cloudflare bypass succeeded for $url")
-                    return@withLock CeoDocResult(doc)
+            val solved = runCatching {
+                CeoSolver.solve(CommonActivity.activity, url, CEO_WEBVIEW_TIMEOUT_MS)
+            }.onFailure { Log.e(TAG, "ceo webview solver failed: $url (${it.message})") }.getOrNull()
+            solved?.userAgent?.takeIf { it.isNotBlank() }?.let { ceoSolvedUserAgent = it }
+            // Read the page again with the cookies the WebView collected.
+            var doc = ceoDocOrNull(ceoDirectGet(url, referer, priority = true))
+            if (doc == null) {
+                val finalUrl = solved?.finalUrl
+                if (!finalUrl.isNullOrBlank() && finalUrl != url) {
+                    doc = ceoDocOrNull(ceoDirectGet(finalUrl, referer, priority = true))
                 }
             }
+            if (doc != null) {
+                lastCeoBypassFailureAt = 0L
+                ceoRetryAfter = 0L
+                Log.i(TAG, "ceo: Cloudflare bypass succeeded for $url")
+                return@withLock CeoDocResult(doc)
+            }
+            // Never leave the session without its previous cookies after a failed bypass attempt.
+            restoreCeoCookie(url, snapshot)
             lastCeoBypassFailureAt = System.currentTimeMillis()
             CeoDocResult(failed = true)
         }
         return lockResult.document
     }
 
-    private suspend fun fetchCeoDocument(url: String, referer: String? = "$CEO_URL/"): CeoDocResult {
-        val first = ceoDirectGet(url, referer)
+    private suspend fun fetchCeoDocument(
+        url: String,
+        referer: String? = "$CEO_URL/",
+        forceBypass: Boolean = false,
+        priority: Boolean = false
+    ): CeoDocResult {
+        val first = ceoDirectGet(url, referer, priority = priority)
         if (first == null) return CeoDocResult(failed = true)
         if (first.code == 404) return CeoDocResult()
         ceoDocOrNull(first)?.let { return CeoDocResult(it) }
         if (!looksLikeCloudflareChallenge(first)) return CeoDocResult(failed = true)
-        // The saved cf_clearance may have expired: drop it and retry the plain request once.
-        if (ceoCookieHeaders(url).isNotEmpty()) {
-            clearCeoCookies()
-            val retry = ceoDirectGet(url, referer)
-            if (retry != null && retry.code == 404) return CeoDocResult()
+        // A challenge can be an edge hiccup: retry the plain request once before opening a WebView.
+        val retry = ceoDirectGet(url, referer, priority = priority)
+        if (retry != null) {
+            if (retry.code == 404) return CeoDocResult()
             ceoDocOrNull(retry)?.let { return CeoDocResult(it) }
         }
-        // Last resort: WebView bypass (single-flight; all other requests reuse its cookies).
-        val bypassed = fetchCeoViaWebView(url, referer)
+        // Still challenged: refresh cf_clearance in a real WebView (single-flight; on failure the
+        // previous cookies are restored so a working session is never destroyed).
+        val bypassed = fetchCeoViaWebView(url, referer, force = forceBypass || priority)
         return CeoDocResult(bypassed, failed = bypassed == null)
     }
 
@@ -853,8 +909,27 @@ class MoviesMod : MainAPI() {
     private suspend fun fetchCeoDocumentSafe(url: String, referer: String? = "$CEO_URL/"): Document? {
         if (System.currentTimeMillis() < ceoRetryAfter) return null
         val result = fetchCeoDocument(url, referer)
-        if (result.document != null) return result.document
+        if (result.document != null) {
+            ceoRetryAfter = 0L
+            return result.document
+        }
         if (result.failed) ceoRetryAfter = System.currentTimeMillis() + CEO_RETRY_COOLDOWN_MS
+        return null
+    }
+
+    // User-initiated page loads must never be blocked by the home-tab cooldown, and they get the
+    // dedicated client so they do not queue behind background tab requests.
+    private suspend fun fetchCeoDocumentForLoad(url: String): Document? {
+        ceoRetryAfter = 0L
+        val first = fetchCeoDocument(url, "$CEO_URL/", forceBypass = true, priority = true)
+        first.document?.let { return it }
+        // One cheap direct retry: a challenge/refresh can finish while the first call was failing.
+        delay(350L)
+        val retry = ceoDocOrNull(ceoDirectGet(url, "$CEO_URL/", priority = true))
+        if (retry != null) {
+            ceoRetryAfter = 0L
+            return retry
+        }
         return null
     }
 
@@ -995,7 +1070,7 @@ class MoviesMod : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // 1) moviesmod.ceo (Cloudflare solved through CloudflareKiller/WebView)
+        // 1) moviesmod.ceo (Cloudflare solved through an attached WebView)
         val ceo = runCatching { fetchCeoMainPage(page, request.data) }
             .onFailure { Log.e(TAG, "ceo main page failed: ${it.message}") }
             .getOrNull()
@@ -1134,7 +1209,13 @@ class MoviesMod : MainAPI() {
 
     private suspend fun fetchCeoSearch(query: String): List<RawSearchItem> {
         val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
-        val document = fetchCeoDocumentSafe("$CEO_URL/?s=$encoded") ?: return emptyList()
+        // /search/ is guarded by a stricter Cloudflare challenge than the home, category and article
+        // pages. Never clear cf_clearance or open a WebView for a search: a failed search must not
+        // destroy the working article session (search() falls back to the mirrors instead).
+        val res = ceoDirectGet("$CEO_URL/?s=$encoded", "$CEO_URL/", priority = true) ?: return emptyList()
+        if (res.code !in 200..299) return emptyList()
+        val document = runCatching { Jsoup.parse(res.text, res.url) }.getOrNull() ?: return emptyList()
+        if (isCloudflareChallenge(document)) return emptyList()
         return document.select("article.latestPost").mapNotNull { el ->
             val link = el.selectFirst("h2.title a[href], h2 a[href], a.post-image[href], a[href]") ?: return@mapNotNull null
             val rawTitle = link.attr("title").trim()
@@ -1207,17 +1288,84 @@ class MoviesMod : MainAPI() {
         }
         val ceoHost = isCeoHost(url)
         val document = if (ceoHost) {
-            fetchCeoDocumentSafe(url, "$CEO_URL/")
+            fetchCeoDocumentForLoad(url)
         } else {
             runCatching {
                 app.get(url, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 20).document
             }.getOrNull()
-        } ?: throw Exception("تعذر تحميل الصفحة: $url")
+        }
+        if (document == null) {
+            // Could not read the .ceo article (Cloudflare): serve the same title from a mirror.
+            if (ceoHost) loadMirrorBySlug(url)?.let { return it }
+            if (ceoHost) {
+                throw Exception("تعذر تحميل الصفحة: $url\nفشل تجاوز حماية Cloudflare على moviesmod.ceo ولم تتوفر نسخة بديلة على المرايا. أعد المحاولة بعد قليل.")
+            }
+            throw Exception("تعذر تحميل الصفحة: $url")
+        }
 
         val looksLikeCeo = ceoHost || document.selectFirst(
             ".entry-content a.maxbutton[href], .entry-content a[href*='modpro.blog'], .entry-content a[href*='modrefer.in']"
         ) != null
         return if (looksLikeCeo) loadCeo(url, document) else loadLegacy(url, document)
+    }
+
+    // "https://moviesmod.ceo/download-harry-potter-season-1-english-hindi-480p-720p-1080p/"
+    // -> "harry potter season 1": drop "download", languages, qualities and release tags.
+    private fun slugQueryFromCeoUrl(url: String): String {
+        val slug = runCatching { URI(url).path.orEmpty() }.getOrNull().orEmpty()
+            .trim('/').substringAfterLast('/')
+        if (slug.isBlank()) return ""
+        var text = runCatching { URLDecoder.decode(slug.replace('-', ' '), "UTF-8") }
+            .getOrDefault(slug.replace('-', ' '))
+        text = SPACES_REGEX.replace(text, " ").trim()
+            .replace(Regex("""^(?i)download\s+"""), "").trim()
+        val stop = SLUG_STOP_REGEX.find(text)?.range?.first ?: text.length
+        return text.substring(0, stop).trim().trimEnd('-', ':', '|', '/', ',').trim()
+    }
+
+    private fun queryTokens(text: String): Set<String> =
+        SEARCH_TOKEN_REGEX.findAll(text.lowercase()).map { it.value }
+            .filter { it.length >= 2 && it !in SEARCH_STOP_WORDS }.toSet()
+
+    private fun pickBestSearchMatch(query: String, items: List<SearchResponse>): SearchResponse? {
+        val wanted = queryTokens(query)
+        if (wanted.isEmpty()) return items.firstOrNull()
+        return items.maxByOrNull { item ->
+            val have = queryTokens(item.name)
+            val overlap = wanted.count { it in have }
+            overlap * 10 - (have.size - overlap).coerceAtLeast(0)
+        }?.takeIf { item -> queryTokens(item.name).any { it in wanted } }
+    }
+
+    private fun hasPlayableSources(loaded: LoadResponse): Boolean {
+        if (loaded is TvSeriesLoadResponse) return loaded.episodes.any { !it.data.isNullOrBlank() }
+        val data = (loaded as? MovieLoadResponse)?.dataUrl ?: return false
+        val parsed = runCatching { parseJson<LoadData>(data) }.getOrNull() ?: return false
+        return parsed.sources.isNotEmpty()
+    }
+
+    private suspend fun loadMirrorBySlug(ceoUrl: String): LoadResponse? {
+        val query = slugQueryFromCeoUrl(ceoUrl)
+        if (query.length < 3) return null
+        Log.i(TAG, "ceo article fetch failed, trying mirrors for \"$query\"")
+        // 1) moviesmod.sbs (modern mirror, direct MP4 links through mmdl.fun)
+        runCatching {
+            val candidates = fetchSbsSearch(query).map { it.response }
+            val best = pickBestSearchMatch(query, candidates) ?: return@runCatching null
+            val (finalUrl, doc) = sbsGetDocument(best.url) ?: return@runCatching null
+            loadSbs(finalUrl, doc).takeIf { hasPlayableSources(it) }
+        }.onFailure { Log.e(TAG, "sbs fallback failed for $ceoUrl: ${it.message}") }.getOrNull()?.let { return it }
+        // 2) moviesmod.cfd (legacy mirror)
+        runCatching {
+            val candidates = fetchSearch(query).map { it.response }
+            val best = pickBestSearchMatch(query, candidates) ?: return@runCatching null
+            val res = app.get(best.url, headers = baseHeaders(), referer = "$LEGACY_URL/", timeout = 20)
+            if (res.code !in 200..299) return@runCatching null
+            val doc = res.document
+            if (isCloudflareChallenge(doc)) return@runCatching null
+            loadLegacy(best.url, doc).takeIf { hasPlayableSources(it) }
+        }.onFailure { Log.e(TAG, "legacy fallback failed for $ceoUrl: ${it.message}") }.getOrNull()?.let { return it }
+        return null
     }
 
     private suspend fun loadSbs(url: String, document: Document): LoadResponse {
