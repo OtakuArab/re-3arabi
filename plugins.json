@@ -2,14 +2,14 @@
     {
         "url": "https://raw.githubusercontent.com/OtakuArab/re-3arabi/builds/3Ashiq.cs3",
         "status": 1,
-        "version": 6,
+        "version": 7,
         "name": "3Ashiq",
         "internalName": "3Ashiq",
         "authors": [
             "OtakuArab"
         ],
         "description": "3ashiq | قصة عشق - مسلسلات تركية مترجمة ومدبلجة وأفلام تركية بجميع السيرفرات",
-        "fileSize": 55477,
+        "fileSize": 61917,
         "repositoryUrl": "https://github.com/OtakuArab/re-3arabi",
         "language": "ar",
         "tvTypes": [
@@ -18,7 +18,7 @@
         ],
         "iconUrl": "https://3ashiq.com/wp-content/uploads/app-icons/icon-192.png",
         "apiVersion": 1,
-        "fileHash": "sha256-16761f04afcab5ee42f67a6de7c34720c3baf677aea3cea98d8bcd3f557d5974"
+        "fileHash": "sha256-24a4044a29d8613eea3b5e056672765792ee289b696a21e86b3db4c169e10422"
     },
     {
         "url": "https://raw.githubusercontent.com/OtakuArab/re-3arabi/builds/3isk.cs3",
