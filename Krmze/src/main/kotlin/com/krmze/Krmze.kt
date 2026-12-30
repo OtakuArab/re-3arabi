@@ -1,5 +1,6 @@
 package com.krmze
 
+import android.util.Base64
 import android.util.Log
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
@@ -103,6 +104,14 @@ class Krmze : MainAPI() {
         private val IFRAME_SRC_REGEX = Regex("""<iframe[^>]+src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         private val FILE_LABEL_REGEX = Regex(
             """file\s*:\s*["']([^"']+)["'](?:\s*,\s*label\s*:\s*["']([^"']*)["'])?""",
+            RegexOption.IGNORE_CASE
+        )
+        private val DIRECT_MEDIA_REGEX = Regex(
+            """https?://[^\s"'<>\\]+?\.(?:m3u8|mp4|mkv|webm|mov)(?:\?[^\s"'<>\\]*)?""",
+            RegexOption.IGNORE_CASE
+        )
+        private val OBFUSCATED_B64_REGEX = Regex(
+            """(?:AlbaPlayerControl|atob)\(\s*["']([A-Za-z0-9+/=_-]{16,})["']""",
             RegexOption.IGNORE_CASE
         )
         private val EP_NUM_REGEX = Regex("""(?:الحلقة|حلقة)\s*(\d+)""")
@@ -724,8 +733,11 @@ class Krmze : MainAPI() {
 
     private fun allIframeSrcs(doc: Document, html: String, baseUrl: String): List<String> {
         val out = linkedSetOf<String>()
-        doc.select("iframe[src]").forEach { frame ->
-            val src = absoluteUrl(baseUrl, frame.attr("src").trim()).replace("&amp;", "&")
+        doc.select("iframe").forEach { frame ->
+            val raw = frame.attr("data-src").trim()
+                .ifBlank { frame.attr("data-litespeed-src").trim() }
+                .ifBlank { frame.attr("src").trim() }
+            val src = absoluteUrl(baseUrl, raw).replace("&amp;", "&")
             if (src.startsWith("http")) out.add(src)
         }
         IFRAME_SRC_REGEX.findAll(html.replace("\\/", "/")).forEach { m ->
@@ -761,6 +773,8 @@ class Krmze : MainAPI() {
             "vidspeed", "vidspeeds" -> "VidSpeed"
             "voe" -> "Voe"
             "vk", "vkid" -> "VK"
+            "ok", "okru", "ok.ru", "ok_ru" -> "OK.ru"
+            "mail", "mailru", "mail.ru", "cloud.mail.ru", "express" -> "Mail.ru"
             else -> raw.trim()
         }
     }
@@ -769,7 +783,8 @@ class Krmze : MainAPI() {
         val host = hostOf(embedUrl)
         val isDirectHost = listOf(
             "cdnplus", "anafast", "mp4plus", "vidspeed", "voe.sx",
-            "brittanytotalunder", "vk.com", "vkvideo", "ok.ru", "odnoklassniki"
+            "brittanytotalunder", "vk.com", "vk.ru", "vkvideo", "ok.ru", "odnoklassniki",
+            "cloud.mail.ru", "my.mail.ru"
         ).any { host.contains(it) }
         if (isDirectHost) {
             return listOf(ServerTarget(serverLabelForHost(host), embedUrl))
@@ -777,24 +792,16 @@ class Krmze : MainAPI() {
 
         val html = fetchHtml(embedUrl, referer = watchUrl) ?: return emptyList()
         val doc = Jsoup.parse(html, embedUrl)
+        val decodedHtml = decodeObfuscatedBlocks(html)
+        val combinedHtml = if (decodedHtml.isNotBlank()) "$html\n$decodedHtml" else html
 
-        // shooof.online (AlbaPlayer-style page) embeds the full server list in #sp-data JSON.
+        // AlbaPlayer-style pages (anaplayer/shooof/...) embed the full server list as JSON.
         val spData = doc.selectFirst("script#sp-data")?.data()?.trim()
         if (!spData.isNullOrBlank()) {
-            val servers = runCatching { JSONObject(spData).optJSONArray("servers") }.getOrNull()
-            if (servers != null) {
-                val out = mutableListOf<ServerTarget>()
-                val seen = linkedSetOf<String>()
-                for (i in 0 until servers.length()) {
-                    val item = servers.optJSONObject(i) ?: continue
-                    val src = absoluteUrl(embedUrl, item.optString("src").trim()).replace("&amp;", "&")
-                    if (!src.startsWith("http") || !seen.add(src)) continue
-                    val srcHost = hostOf(src)
-                    val label = normalizeServerLabel(item.optString("name"), srcHost)
-                    out.add(ServerTarget(label, src))
-                }
-                if (out.isNotEmpty()) return out
-            }
+            val parsed = parseJsonValueLoose(spData)
+            val out = mutableListOf<ServerTarget>()
+            collectServerTargets(parsed, embedUrl, out)
+            if (out.isNotEmpty()) return out
         }
 
         // vidtube.buzz: one page with ?serv=N tabs. A tab is either a stream-host iframe
@@ -835,7 +842,7 @@ class Krmze : MainAPI() {
 
         // anaplayer.online / shooof.online (and any other AlbaPlayer wrapper): the real stream
         // host iframe is different from the wrapper host; skip self/albaplayer iframes.
-        val inner = allIframeSrcs(doc, html, embedUrl).filter { src ->
+        val inner = allIframeSrcs(doc, combinedHtml, embedUrl).filter { src ->
             val h = hostOf(src)
             h.isNotBlank() && h != host && !src.contains("albaplayer", true)
         }
@@ -926,31 +933,598 @@ class Krmze : MainAPI() {
             )
         }
 
+        val hasNativeExtractor = isNativeExtractorHost(host)
+        if (hasNativeExtractor) {
+            extractNatively(embedUrl, target.label, results)
+        }
+
         if (target.builtinOnly) {
-            extractWithBuiltin(target.label, embedUrl, watchUrl, subtitleCallback, results)
+            if (results.isEmpty()) {
+                extractWithBuiltin(target.label, embedUrl, watchUrl, subtitleCallback, results)
+            }
             return results
         }
 
         val builtinFirst = host.contains("voe.sx") || host.contains("brittanytotalunder") ||
-            host.contains("vk.com") || host.contains("vkvideo") ||
+            host.contains("vk.com") || host.contains("vk.ru") || host.contains("vkvideo") ||
             host.contains("ok.ru") || host.contains("odnoklassniki")
-        if (builtinFirst) {
+        if (results.isEmpty() && builtinFirst) {
             extractWithBuiltin(target.label, embedUrl, watchUrl, subtitleCallback, results)
         }
 
         if (results.isEmpty()) {
             val html = fetchHtml(embedUrl, referer = watchUrl)
             if (html != null) {
+                val decoded = decodeObfuscatedBlocks(html)
                 val unpacked = unpackDeanEdwards(html)
-                val content = (unpacked ?: html).replace("\\/", "/").replace("&amp;", "&")
+                val content = ((unpacked ?: html) + "\n" + decoded)
+                    .replace("\\/", "/")
+                    .replace("\\u0026", "&")
+                    .replace("\\u003d", "=")
+                    .replace("&amp;", "&")
                 results.addAll(extractStreams(content, target.label, embedUrl, host))
             }
         }
 
-        if (results.isEmpty() && !builtinFirst) {
+        if (results.isEmpty() && !builtinFirst && !hasNativeExtractor) {
             extractWithBuiltin(target.label, embedUrl, watchUrl, subtitleCallback, results)
         }
         return results
+    }
+
+    private fun isNativeExtractorHost(host: String): Boolean {
+        val h = host.lowercase(Locale.US)
+        return h.contains("ok.ru") || h.contains("odnoklassniki") ||
+            h.contains("vk.com") || h.contains("vk.ru") || h.contains("vkvideo") ||
+            h.contains("voe.") || h.contains("brittanytotalunder") ||
+            h.contains("cloud.mail.ru") || h.contains("my.mail.ru")
+    }
+
+    private suspend fun extractNatively(
+        embedUrl: String,
+        label: String,
+        out: MutableList<StreamResult>
+    ) {
+        val host = hostOf(embedUrl).lowercase(Locale.US)
+        runCatching {
+            when {
+                host.contains("ok.ru") || host.contains("odnoklassniki") ->
+                    extractOkRu(embedUrl, label, out)
+                host.contains("vk.com") || host.contains("vk.ru") || host.contains("vkvideo") ->
+                    extractVk(embedUrl, label, out)
+                host.contains("voe.") || host.contains("brittanytotalunder") ->
+                    extractVoe(embedUrl, label, out)
+                host.contains("cloud.mail.ru") ->
+                    extractCloudMailRu(embedUrl, label, out)
+                host.contains("my.mail.ru") ->
+                    extractMyMailRu(embedUrl, label, out)
+            }
+        }.onFailure { Log.d(TAG, "native extractor failed ($embedUrl): ${it.message}") }
+    }
+
+    private suspend fun extractOkRu(url: String, label: String, out: MutableList<StreamResult>) {
+        val embedUrl = normalizeOkRuUrl(url)
+        val html = fetchHtml(embedUrl, referer = "https://ok.ru/") ?: return
+        val doc = Jsoup.parse(html, embedUrl)
+        var optionsRaw = doc.selectFirst("[data-options]")?.attr("data-options").orEmpty()
+        if (optionsRaw.isBlank()) {
+            val m = Regex("""data-options\s*=\s*"([^"]+)"|data-options\s*=\s*'([^']+)'""").find(html)
+            optionsRaw = (m?.groupValues?.getOrNull(1) ?: m?.groupValues?.getOrNull(2)).orEmpty()
+        }
+        val opts = parseJsonObjectLoose(optionsRaw)
+        val flashvars = opts?.optJSONObject("flashvars")
+            ?: parseJsonObjectLoose(opts?.optString("flashvars").orEmpty())
+        val meta = flashvars?.optJSONObject("metadata")
+            ?: parseJsonObjectLoose(flashvars?.optString("metadata").orEmpty())
+            ?: opts?.optJSONObject("metadata")
+            ?: parseJsonObjectLoose(findJsonObjectField(html, "metadata").orEmpty())
+
+        val hls = meta?.optString("hlsManifestUrl").orEmpty()
+            .ifBlank { meta?.optString("hlsMasterPlaylistUrl").orEmpty() }
+            .ifBlank { findJsonString(html, "hlsManifestUrl") }
+            .ifBlank { findJsonString(html, "hlsMasterPlaylistUrl") }
+        val cleanHls = normalizeHttpUrl(hls)
+        if (cleanHls.startsWith("http")) {
+            out.add(
+                StreamResult(
+                    label = label,
+                    url = cleanHls,
+                    referer = "https://ok.ru/",
+                    quality = Qualities.Unknown.value,
+                    headers = emptyMap(),
+                    type = ExtractorLinkType.M3U8
+                )
+            )
+        }
+
+        val videos = meta?.optJSONArray("videos") ?: findJsonArrayField(html, "videos")
+        if (videos != null) {
+            for (i in 0 until videos.length()) {
+                val v = videos.optJSONObject(i) ?: continue
+                val videoUrl = normalizeHttpUrl(v.optString("url"))
+                if (!videoUrl.startsWith("http")) continue
+                val name = v.optString("name").trim()
+                out.add(
+                    StreamResult(
+                        label = label,
+                        url = videoUrl,
+                        referer = "https://ok.ru/",
+                        quality = qualityFromName(name),
+                        headers = emptyMap(),
+                        type = if (isM3u8Url(videoUrl)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                    )
+                )
+            }
+        }
+        if (out.isEmpty()) {
+            val direct = findJsonString(html, "hlsManifestUrl").ifBlank {
+                findJsonString(html, "hlsMasterPlaylistUrl")
+            }
+            val cleanDirect = normalizeHttpUrl(direct)
+            if (cleanDirect.startsWith("http")) {
+                out.add(
+                    StreamResult(
+                        label = label,
+                        url = cleanDirect,
+                        referer = "https://ok.ru/",
+                        quality = Qualities.Unknown.value,
+                        headers = emptyMap(),
+                        type = ExtractorLinkType.M3U8
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun extractVk(url: String, label: String, out: MutableList<StreamResult>) {
+        val html = fetchHtml(url, referer = "https://vk.com/") ?: return
+        val fields = listOf(
+            "url2160" to Qualities.P2160.value,
+            "url1440" to Qualities.P1440.value,
+            "url1080" to Qualities.P1080.value,
+            "url720" to Qualities.P720.value,
+            "url480" to Qualities.P480.value,
+            "url360" to Qualities.P360.value,
+            "url240" to Qualities.P240.value
+        )
+        for ((field, quality) in fields) {
+            val videoUrl = normalizeHttpUrl(findJsonString(html, field))
+            if (!videoUrl.startsWith("http")) continue
+            out.add(
+                StreamResult(
+                    label = label,
+                    url = videoUrl,
+                    referer = "https://vk.com/",
+                    quality = quality,
+                    headers = emptyMap(),
+                    type = if (isM3u8Url(videoUrl)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                )
+            )
+        }
+        if (out.isEmpty()) {
+            val hls = findJsonString(html, "hls").ifBlank { findJsonString(html, "hls_ondemand") }
+            val cleanHls = normalizeHttpUrl(hls)
+            if (cleanHls.startsWith("http")) {
+                out.add(
+                    StreamResult(
+                        label = label,
+                        url = cleanHls,
+                        referer = "https://vk.com/",
+                        quality = Qualities.Unknown.value,
+                        headers = emptyMap(),
+                        type = ExtractorLinkType.M3U8
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun extractVoe(url: String, label: String, out: MutableList<StreamResult>) {
+        val initialOrigin = originOf(url) ?: "https://voe.sx"
+        var currentUrl = normalizeVoeUrl(url, initialOrigin)
+        var html = ""
+        for (attempt in 0 until 3) {
+            val res = runCatching {
+                app.get(
+                    url = currentUrl,
+                    referer = "$initialOrigin/",
+                    headers = baseHeaders(),
+                    timeout = 30
+                )
+            }.getOrNull() ?: break
+            currentUrl = res.url
+            html = res.text
+            val redirect = Regex("""window\.location(?:\.href)?\s*=\s*['"](https?://[^'"]+)['"]""")
+                .find(html)?.groupValues?.get(1)
+            if (redirect != null && redirect != currentUrl) currentUrl = redirect else break
+        }
+        if (html.isBlank()) return
+        val origin = originOf(currentUrl) ?: initialOrigin
+        val ref = "$origin/"
+        val payload = Regex(
+            """<script[^>]*type=["']application/json["'][^>]*>\s*\[\s*"([^"]+)"\s*\]\s*</script>""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.get(1)
+        if (!payload.isNullOrBlank()) {
+            val decoded = decodeVoe(payload)
+            if (decoded != null) {
+                val hls = normalizeHttpUrl(decoded.optString("source"))
+                val mp4 = normalizeHttpUrl(decoded.optString("direct_access_url"))
+                if (hls.startsWith("http")) {
+                    out.add(
+                        StreamResult(
+                            label = label,
+                            url = hls,
+                            referer = ref,
+                            quality = Qualities.Unknown.value,
+                            headers = emptyMap(),
+                            type = ExtractorLinkType.M3U8
+                        )
+                    )
+                    return
+                }
+                if (mp4.startsWith("http")) {
+                    out.add(
+                        StreamResult(
+                            label = label,
+                            url = mp4,
+                            referer = ref,
+                            quality = Qualities.P720.value,
+                            headers = emptyMap(),
+                            type = ExtractorLinkType.VIDEO
+                        )
+                    )
+                    return
+                }
+            }
+        }
+        val rawHls = Regex("""['"]hls['"]\s*:\s*['"]([^'"]+)['"]""").find(html)?.groupValues?.get(1)
+        if (!rawHls.isNullOrBlank()) {
+            val hls = if (rawHls.startsWith("http")) rawHls else runCatching {
+                String(Base64.decode(rawHls, Base64.DEFAULT), Charsets.UTF_8)
+            }.getOrNull().orEmpty()
+            val clean = normalizeHttpUrl(hls)
+            if (clean.startsWith("http")) {
+                out.add(
+                    StreamResult(
+                        label = label,
+                        url = clean,
+                        referer = ref,
+                        quality = Qualities.Unknown.value,
+                        headers = emptyMap(),
+                        type = ExtractorLinkType.M3U8
+                    )
+                )
+            }
+        }
+    }
+
+    private fun decodeVoe(input: String): JSONObject? = runCatching {
+        val rot = buildString(input.length) {
+            for (c in input) {
+                when (c) {
+                    in 'a'..'z' -> append('a' + (c - 'a' + 13) % 26)
+                    in 'A'..'Z' -> append('A' + (c - 'A' + 13) % 26)
+                    else -> append(c)
+                }
+            }
+        }
+        var cleaned = rot
+        for (m in listOf("@$", "^^", "~@", "%?", "*~", "!!", "#&")) {
+            cleaned = cleaned.replace(m, "")
+        }
+        val step1 = String(Base64.decode(cleaned, Base64.DEFAULT), Charsets.ISO_8859_1)
+        val shifted = CharArray(step1.length) { i -> (step1[i].code - 3).toChar() }
+        val reversed = String(shifted).reversed()
+        val jsonStr = String(Base64.decode(reversed, Base64.DEFAULT), Charsets.UTF_8)
+        JSONObject(jsonStr)
+    }.getOrNull()
+
+    private suspend fun extractCloudMailRu(url: String, label: String, out: MutableList<StreamResult>) {
+        val weblink = Regex("""cloud\.mail\.ru/public/([^?#]+)""").find(url)
+            ?.groupValues?.get(1)?.trim('/') ?: return
+        val dispatcherText = fetchHtml(
+            "https://cloud.mail.ru/api/v2/dispatcher",
+            referer = "https://cloud.mail.ru/",
+            extraHeaders = mapOf("Accept" to "application/json")
+        ) ?: return
+        val root = parseJsonObjectLoose(dispatcherText) ?: return
+        val body = root.optJSONObject("body") ?: root
+        val getArr = body.optJSONArray("weblink_get") ?: root.optJSONArray("weblink_get")
+        var base = getArr?.optJSONObject(0)?.optString("url").orEmpty()
+        if (base.isBlank()) {
+            val m = Regex(""""weblink_get"\s*:\s*\[\s*\{[^}]*?"url"\s*:\s*"((?:[^"\\]|\\.)*)"""" )
+                .find(dispatcherText)
+            base = m?.let { unescapeJs(it.groupValues[1]) }.orEmpty()
+        }
+        base = normalizeHttpUrl(base).trimEnd('/')
+        if (base.isBlank()) return
+        val direct = "$base/$weblink"
+        val display = label.ifBlank { "Mail.ru" }
+        out.add(
+            StreamResult(
+                label = display,
+                url = direct,
+                referer = "https://cloud.mail.ru/public/$weblink",
+                quality = Qualities.Unknown.value,
+                headers = emptyMap(),
+                type = ExtractorLinkType.VIDEO
+            )
+        )
+    }
+
+    private suspend fun extractMyMailRu(url: String, label: String, out: MutableList<StreamResult>) {
+        val vidId = Regex("""/video/(?:embed/)?([^/?#]+)""").find(url)?.groupValues?.get(1) ?: return
+        val res = runCatching {
+            app.get(
+                url = "https://my.mail.ru/+/video/meta/$vidId",
+                referer = url,
+                headers = baseHeaders(),
+                timeout = 30
+            )
+        }.getOrNull() ?: return
+        val videoKey = runCatching { res.cookies["video_key"]?.toString().orEmpty() }.getOrDefault("")
+        val json = parseJsonObjectLoose(res.text) ?: return
+        val videos = json.optJSONArray("videos") ?: return
+        for (i in 0 until videos.length()) {
+            val v = videos.optJSONObject(i) ?: continue
+            var videoUrl = normalizeHttpUrl(v.optString("url"))
+            if (videoUrl.isBlank()) continue
+            if (videoKey.isNotBlank()) {
+                videoUrl += (if (videoUrl.contains("?")) "&" else "?") + "video_key=$videoKey"
+            }
+            val name = v.optString("key").trim()
+            out.add(
+                StreamResult(
+                    label = label,
+                    url = videoUrl,
+                    referer = url,
+                    quality = qualityFromName(name),
+                    headers = emptyMap(),
+                    type = if (isM3u8Url(videoUrl)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                )
+            )
+        }
+    }
+
+    private fun decodeObfuscatedBlocks(html: String): String {
+        if (!html.contains("AlbaPlayerControl", true) && !html.contains("atob(", true)) return ""
+        val sb = StringBuilder()
+        OBFUSCATED_B64_REGEX.findAll(html).forEach { m ->
+            val decoded = runCatching {
+                String(Base64.decode(m.groupValues[1], Base64.DEFAULT), Charsets.UTF_8)
+            }.getOrNull()
+            if (!decoded.isNullOrBlank()) sb.append('\n').append(decoded)
+        }
+        return sb.toString()
+    }
+
+    private fun collectServerTargets(root: Any?, baseUrl: String, out: MutableList<ServerTarget>) {
+        val seen = out.map { it.embedUrl }.toMutableSet()
+        fun visit(node: Any?) {
+            when (node) {
+                is JSONObject -> {
+                    var rawUrl = ""
+                    for (key in listOf("src", "url", "file", "link", "source", "embed", "iframe")) {
+                        val value = node.optString(key).trim()
+                        if (value.startsWith("http")) {
+                            rawUrl = value
+                            break
+                        }
+                    }
+                    if (rawUrl.isNotBlank()) {
+                        val abs = absoluteUrl(baseUrl, rawUrl).replace("&amp;", "&")
+                        val lower = abs.lowercase(Locale.US)
+                        val junk = abs == baseUrl ||
+                            lower.contains("google") || lower.contains("doubleclick") ||
+                            Regex("""\.(?:jpe?g|png|webp|gif|svg|css|js)(?:\?|$)""").containsMatchIn(lower)
+                        if (abs.startsWith("http") && !junk && seen.add(abs)) {
+                            val srcHost = hostOf(abs)
+                            val name = listOf("name", "label", "title", "server", "quality")
+                                .map { node.optString(it).trim() }
+                                .firstOrNull { it.isNotBlank() }
+                                .orEmpty()
+                            val serverLabel = normalizeServerLabel(name, srcHost)
+                                .ifBlank { serverLabelForHost(srcHost) }
+                            if (isMediaUrl(abs)) {
+                                out.add(
+                                    ServerTarget(
+                                        label = serverLabel,
+                                        embedUrl = abs,
+                                        directType = if (isM3u8Url(abs)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO,
+                                        referer = baseUrl
+                                    )
+                                )
+                            } else {
+                                out.add(ServerTarget(serverLabel, abs))
+                            }
+                        }
+                    }
+                    val keys = node.keys()
+                    while (keys.hasNext()) visit(node.opt(keys.next()))
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) visit(node.opt(i))
+                }
+            }
+        }
+        visit(root)
+    }
+
+    private fun parseJsonValueLoose(raw: String): Any? {
+        val text = raw.trim()
+        if (text.isBlank()) return null
+        val starts = listOf(text.indexOf('{'), text.indexOf('[')).filter { it >= 0 }
+        val start = starts.minOrNull() ?: return null
+        val end = findJsonEnd(text, start)
+        if (end <= start) return null
+        val body = text.substring(start, end + 1)
+        return if (text[start] == '{') {
+            runCatching { JSONObject(body) }.getOrNull()
+        } else {
+            runCatching { JSONArray(body) }.getOrNull()
+        }
+    }
+
+    private fun parseJsonObjectLoose(raw: String): JSONObject? {
+        if (raw.isBlank()) return null
+        val text = raw.trim()
+            .replace("&quot;", "\"")
+            .replace("&#34;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+        val start = text.indexOf('{')
+        if (start < 0) return null
+        val end = findJsonEnd(text, start)
+        if (end <= start) return null
+        return runCatching { JSONObject(text.substring(start, end + 1)) }.getOrNull()
+    }
+
+    private fun parseJsonArrayLoose(raw: String): JSONArray? {
+        if (raw.isBlank()) return null
+        val text = raw.trim()
+        val start = text.indexOf('[')
+        if (start < 0) return null
+        val end = findJsonEnd(text, start)
+        if (end <= start) return null
+        return runCatching { JSONArray(text.substring(start, end + 1)) }.getOrNull()
+    }
+
+    private fun findJsonEnd(text: String, start: Int): Int {
+        if (start !in text.indices) return -1
+        val open = text[start]
+        val close = when (open) {
+            '{' -> '}'
+            '[' -> ']'
+            else -> return -1
+        }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var i = start
+        while (i < text.length) {
+            val c = text[i]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    open -> depth++
+                    close -> {
+                        depth--
+                        if (depth == 0) return i
+                    }
+                }
+            }
+            i++
+        }
+        return -1
+    }
+
+    private fun findJsonObjectField(html: String, key: String): String? {
+        val marker = "\"$key\""
+        var from = 0
+        while (true) {
+            val idx = html.indexOf(marker, from)
+            if (idx < 0) return null
+            val colon = html.indexOf(':', idx + marker.length)
+            if (colon < 0) return null
+            val start = html.indexOf('{', colon + 1)
+            if (start >= 0) {
+                val end = findJsonEnd(html, start)
+                if (end > start) return html.substring(start, end + 1)
+            }
+            from = idx + marker.length
+        }
+    }
+
+    private fun findJsonArrayField(html: String, key: String): JSONArray? {
+        val marker = "\"$key\""
+        var from = 0
+        while (true) {
+            val idx = html.indexOf(marker, from)
+            if (idx < 0) return null
+            val colon = html.indexOf(':', idx + marker.length)
+            if (colon < 0) return null
+            var start = colon + 1
+            while (start < html.length && html[start].isWhitespace()) start++
+            if (start < html.length && html[start] == '[') {
+                val end = findJsonEnd(html, start)
+                if (end > start) {
+                    return runCatching { JSONArray(html.substring(start, end + 1)) }.getOrNull()
+                }
+            }
+            from = idx + marker.length
+        }
+    }
+
+    private fun findJsonString(html: String, key: String): String {
+        val marker = "\"$key\""
+        var from = 0
+        while (true) {
+            val idx = html.indexOf(marker, from)
+            if (idx < 0) return ""
+            val colon = html.indexOf(':', idx + marker.length)
+            if (colon < 0) return ""
+            var i = colon + 1
+            while (i < html.length && html[i].isWhitespace()) i++
+            if (i < html.length && html[i] == '"') {
+                val raw = readJsString(html, i)?.first.orEmpty()
+                if (raw.isNotBlank()) return unescapeJs(raw)
+            }
+            from = idx + marker.length
+        }
+    }
+
+    private fun normalizeOkRuUrl(url: String): String {
+        val clean = url.trim()
+        if (clean.contains("/videoembed/")) return clean
+        if (clean.contains("/video/")) return clean.replace("/video/", "/videoembed/")
+        val m = Regex("""(?:ok\.ru|odnoklassniki\.ru)/(?:video/)?(\d+)""", RegexOption.IGNORE_CASE).find(clean)
+        if (m != null) return "https://ok.ru/videoembed/${m.groupValues[1]}"
+        return clean
+    }
+
+    private fun normalizeVoeUrl(url: String, origin: String): String {
+        val clean = url.trim()
+        if (clean.contains("/e/")) return clean
+        val id = Regex("""voe\.[a-z0-9.-]+/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
+            .find(clean)?.groupValues?.get(1)
+        return if (!id.isNullOrBlank()) "$origin/e/$id" else clean
+    }
+
+    private fun normalizeHttpUrl(raw: String): String {
+        val clean = unescapeJs(raw).trim()
+        return if (clean.startsWith("//")) "https:$clean" else clean
+    }
+
+    private fun originOf(url: String): String? = runCatching {
+        val uri = URI(url)
+        val scheme = uri.scheme ?: "https"
+        val host = uri.host ?: return null
+        val port = if (uri.port > 0) ":${uri.port}" else ""
+        "$scheme://$host$port"
+    }.getOrNull()
+
+    private fun qualityFromName(name: String?): Int {
+        val n = name?.trim()?.lowercase(Locale.US).orEmpty()
+        return when (n) {
+            "mobile" -> Qualities.P144.value
+            "lowest" -> Qualities.P240.value
+            "low" -> Qualities.P360.value
+            "sd" -> Qualities.P480.value
+            "hd" -> Qualities.P720.value
+            "full" -> Qualities.P1080.value
+            "quad" -> Qualities.P1440.value
+            "ultra" -> Qualities.P2160.value
+            else -> qualityFromLabel(n)
+        }
     }
 
     private suspend fun extractWithBuiltin(
@@ -1018,6 +1592,14 @@ class Krmze : MainAPI() {
             val quality = qualityFromLabel(m.groupValues.getOrNull(2))
             val type = if (isM3u8Url(rawUrl)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             out.add(StreamResult(label, rawUrl, referer, quality, headers, type))
+        }
+        if (out.isEmpty()) {
+            DIRECT_MEDIA_REGEX.findAll(content).forEach { m ->
+                val rawUrl = m.value.trim().trimEnd('"', '\'', ',', ';', ')', ']')
+                if (!isMediaUrl(rawUrl) || !seen.add(rawUrl)) return@forEach
+                val type = if (isM3u8Url(rawUrl)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                out.add(StreamResult(label, rawUrl, referer, Qualities.Unknown.value, headers, type))
+            }
         }
         if (out.isEmpty()) {
             Log.d(TAG, "no streams extracted from $embedUrl")
