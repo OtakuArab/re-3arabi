@@ -153,6 +153,30 @@ object LodyExtractors {
         return any
     }
 
+    /** Maps host patterns to exact Lodynet server display names. */
+    private fun resolveLodynetServerName(host: String, originalName: String?): String {
+        val lower = host.lowercase()
+        return when {
+            lower.contains("vidlo.") || lower == "vidlo.us" -> "ViD LO"
+            lower.contains("nuvorel.") || lower.contains("rubyvidhub.") -> "watchvideo"
+            lower.contains("megamax.") -> "Megamx"
+            lower.contains("vinovo.") -> "Vinovo"
+            lower.contains("uqload.") -> "Uqload"
+            lower.contains("vidmoly.") -> "Listeamed"
+            lower.contains("adblocktape.") || lower.contains("streamtape.") || lower.contains("shavetape.") -> "Jaw"
+            lower.contains("embedorigin.") || lower.contains("larhu") -> "Larhu"
+            lower.contains("voe.sx") -> "Upnshare"
+            lower.contains("ok.ru") -> "ok.ru"
+            lower.contains("dsvplay.") || lower.contains("my3cloud.") -> "Doodws"
+            lower.contains("hgcloud.") || lower.contains("mixdrop.top") -> "Playersb"
+            lower.contains("morencius.") || lower.contains("vidhidevip.") -> "VidHide"
+            lower.contains("mixdrop.st") || lower.contains("mixdroop.") -> "Ninjastm"
+            lower.contains("vk.ru") -> "Fembed"
+            lower.contains("bysezejataos.") -> "playtube"
+            else -> originalName?.takeIf { it.isNotBlank() } ?: lower.removePrefix("www.").substringBefore(".")
+        }
+    }
+
     private suspend fun extractInternal(
         rawUrl: String,
         referer: String?,
@@ -169,28 +193,29 @@ object LodyExtractors {
         val host = hostOf(rawUrl)
         val origin = originOf(rawUrl).ifBlank { "https://$host" }
         val refererSafe = referer?.takeIf { it.isNotBlank() } ?: "$origin/"
-        val label = serverName?.takeIf { it.isNotBlank() } ?: host.removePrefix("www.").substringBefore(".")
+        // Use the exact Lodynet server name for display
+        val displayName = resolveLodynetServerName(host, serverName)
 
         val handled = when {
             host.contains("vidlo.") || host == "vidlo.us" -> {
                 val target = if (tokenVidlo.isNotBlank()) appendToken(rawUrl, tokenVidlo) else rawUrl
-                extractVidLo(target, refererSafe, label, tracked)
+                extractVidLo(target, refererSafe, displayName, tracked)
             }
             host.contains("nuvorel.") || host.contains("rubyvidhub.") -> {
                 val target = if (tokenVidlo.isNotBlank()) appendToken(rawUrl, tokenVidlo) else rawUrl
-                extractVidLo(target, refererSafe, label, tracked)
+                extractVidLo(target, refererSafe, displayName, tracked)
             }
             host.contains("megamax.") -> {
-                if (depth < 2) extractMegaMax(rawUrl, refererSafe, label, subtitleCallback, tracked, depth)
+                if (depth < 2) extractMegaMax(rawUrl, refererSafe, displayName, subtitleCallback, tracked, depth)
                 else false
             }
-            host.contains("vinovo.") -> extractVinovo(rawUrl, refererSafe, label, tracked)
-            host.contains("uqload.") -> extractUqload(rawUrl, refererSafe, label, tracked)
-            host.contains("vidmoly.") -> extractVidmoly(rawUrl, refererSafe, label, tracked)
+            host.contains("vinovo.") -> extractVinovo(rawUrl, refererSafe, displayName, tracked)
+            host.contains("uqload.") -> extractUqload(rawUrl, refererSafe, displayName, tracked)
+            host.contains("vidmoly.") -> extractVidmoly(rawUrl, refererSafe, displayName, tracked)
             host.contains("adblocktape.") || host.contains("streamtape.") || host.contains("shavetape.") -> {
-                extractStreamTape(rawUrl, refererSafe, label, tracked)
+                extractStreamTape(rawUrl, refererSafe, displayName, tracked)
             }
-            host.contains("embedorigin.") || host.contains("larhu") -> extractLarhu(rawUrl, refererSafe, label, tracked)
+            host.contains("embedorigin.") || host.contains("larhu") -> extractLarhu(rawUrl, refererSafe, displayName, tracked)
             else -> false
         }
         if (handled || counted) return true
