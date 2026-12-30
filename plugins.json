@@ -603,6 +603,27 @@
         "fileHash": "sha256-dbb8146ce0453f8e64fb8218c5a1f328b5d200e3b34e038776d6a743d6bc0478"
     },
     {
+        "url": "https://raw.githubusercontent.com/OtakuArab/re-3arabi/builds/Krmze.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "Krmze",
+        "internalName": "Krmze",
+        "authors": [
+            "OtakuArab"
+        ],
+        "description": "قرمزي | Krmze - مسلسلات وأفلام تركية مترجمة مع جميع سيرفرات التشغيل",
+        "fileSize": 52243,
+        "repositoryUrl": "https://github.com/OtakuArab/re-3arabi",
+        "language": "ar",
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "iconUrl": "https://krmze.org/templates/krmzeorg/img/krmze-icon-192.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-8171e754810c204cad70d9889f71686b0227cd831d000f6d0326429c4536bc4b"
+    },
+    {
         "url": "https://raw.githubusercontent.com/OtakuArab/re-3arabi/builds/Krmzy.cs3",
         "status": 1,
         "version": 2,
