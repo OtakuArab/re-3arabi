@@ -115,6 +115,13 @@ class Krmze : MainAPI() {
             RegexOption.IGNORE_CASE
         )
         private const val EXTRACT_TARGET_TIMEOUT_MS = 25_000L
+        // Appended to episode URLs used as grouped series cards in "أحدث الحلقات"; load() strips
+        // it and resolves the canonical series page from the episode page.
+        private const val SERIES_CARD_FLAG = "&kzSeries=1"
+        private val EPISODE_SUFFIX_REGEX = Regex("""\s*(?:ال)?حلقة\s*\d+.*$""")
+        private val GENRE_SLUGS = setOf(
+            "romance", "action-adventure", "comedy", "family", "crime", "history", "war"
+        )
 
         private const val DOH_CACHE_MS = 10 * 60 * 1000L
         private const val DOH_FAIL_CACHE_MS = 30 * 1000L
@@ -357,12 +364,52 @@ class Krmze : MainAPI() {
         if (html == null) return newHomePageResponse(request.name, emptyList(), false)
         val doc = Jsoup.parse(html, mainUrl)
         val items = mutableListOf<SearchResponse>()
+        if (paginated) {
+            // "أحدث الحلقات" cards are single episodes; group them locally by series (one card
+            // per series, in the order the series first appears) instead of showing every
+            // episode as its own card. The grouped card keeps the newest episode URL tagged
+            // with SERIES_CARD_FLAG, and load() resolves the canonical series page lazily.
+            val groups = linkedMapOf<String, SearchResponse>()
+            doc.select("a.kz-card[href]").forEach { card ->
+                val base = cardToSearch(card) ?: return@forEach
+                val seriesTitle = seriesTitleFromCard(card)
+                val key = seriesTitle.lowercase(Locale.US)
+                if (key.isBlank() || groups.containsKey(key)) return@forEach
+                groups[key] = newTvSeriesSearchResponse(
+                    seriesTitle,
+                    base.url + SERIES_CARD_FLAG,
+                    TvType.TvSeries
+                ) {
+                    this.posterUrl = base.posterUrl
+                }
+            }
+            items.addAll(groups.values)
+            return newHomePageResponse(request.name, items, items.isNotEmpty())
+        }
         val seen = linkedSetOf<String>()
         doc.select("a.kz-card[href]").forEach { card ->
             val item = cardToSearch(card) ?: return@forEach
             if (seen.add(item.url)) items.add(item)
         }
         return newHomePageResponse(request.name, items, paginated && items.isNotEmpty())
+    }
+
+    private fun seriesTitleFromCard(card: Element): String {
+        // <span class="kz-t1">مسلسل حبك نار <q>الحلقة 17 مترجمة</q></span> -> "حبك نار"
+        val t1 = card.selectFirst(".kz-t1")
+        val fromT1 = if (t1 != null) {
+            val clone = t1.clone()
+            clone.select("q").remove()
+            clone.text().trim()
+        } else ""
+        val raw = fromT1.ifBlank {
+            card.attr("title").trim().ifBlank {
+                card.selectFirst("img[alt]")?.attr("alt")?.trim().orEmpty()
+            }
+        }
+        var title = EPISODE_SUFFIX_REGEX.replace(raw.trim(), "").trim()
+        if (title.startsWith("مسلسل ")) title = title.removePrefix("مسلسل ").trim()
+        return title.trim(' ', '-', '–', '|', ':').ifBlank { raw.trim() }
     }
 
     private fun searchCards(html: String, baseUrl: String): List<SearchResponse> {
@@ -397,14 +444,38 @@ class Krmze : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val targetUrl = fixUrl(url.trim())
+        val rawUrl = fixUrl(url.trim())
+        val isSeriesCard = rawUrl.contains(SERIES_CARD_FLAG)
+        val targetUrl = rawUrl.replace(SERIES_CARD_FLAG, "")
         val html = fetchHtml(targetUrl) ?: throw Exception("تعذر تحميل الصفحة: $targetUrl")
         val doc = Jsoup.parse(html, targetUrl)
+        if (isSeriesCard) {
+            // Grouped home-rail card: resolve the canonical series page from the episode page.
+            val seriesUrl = seriesLinkFromEpisodeDoc(doc, targetUrl)
+            if (seriesUrl != null) {
+                val seriesHtml = fetchHtml(seriesUrl) ?: throw Exception("تعذر تحميل الصفحة: $seriesUrl")
+                return loadSeries(seriesUrl, Jsoup.parse(seriesHtml, seriesUrl))
+            }
+        }
         return if (targetUrl.contains("series.php")) {
             loadSeries(targetUrl, doc)
         } else {
             loadVideo(targetUrl, doc)
         }
+    }
+
+    private fun seriesLinkFromEpisodeDoc(doc: Document, baseUrl: String): String? {
+        // Episode pages link to their series from the hero and the "صفحة المسلسل" button.
+        doc.selectFirst("a[title='صفحة المسلسل'][href*='series.php?s=']")?.let { a ->
+            val href = absoluteUrl(baseUrl, a.attr("href").trim())
+            if (href.startsWith("http")) return href
+        }
+        for (a in doc.select("a[href*='series.php?s=']")) {
+            val href = absoluteUrl(baseUrl, a.attr("href").trim())
+            val slug = href.substringAfter("s=", "").substringBefore("&").lowercase(Locale.US)
+            if (slug.isNotBlank() && slug !in GENRE_SLUGS) return href
+        }
+        return null
     }
 
     private fun cleanEpisodeName(rawTitle: String, seriesTitle: String): String {

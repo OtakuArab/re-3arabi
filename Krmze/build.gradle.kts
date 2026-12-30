@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "قرمزي | Krmze - مسلسلات وأفلام تركية مترجمة مع جميع سيرفرات التشغيل"
